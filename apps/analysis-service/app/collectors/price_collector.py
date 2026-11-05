@@ -4,6 +4,7 @@ import yfinance as yf
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from app.models.db_models import Stock, Market
+from app.collectors.session_math import first_unclosed_date
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,10 @@ async def collect_prices(
     end_date = now + timedelta(days=1)
     start_str = start_date.strftime("%Y-%m-%d")
     end_str = end_date.strftime("%Y-%m-%d")
+    # 거래소 현지 기준 아직 마감 안 된 세션의 봉은 버린다 — 배치 도중 현지 자정을 넘기면
+    # 뒤쪽 종목만 다음 날짜 봉을 받아 데이터 계약이 끊긴다(session_math 참조).
+    # 배치 시작 시 한 번만 잡는다 — 같은 배치 안에서 경계가 바뀌지 않게.
+    unclosed_from = first_unclosed_date(market_code)
 
     collected = 0
     skipped = 0
@@ -57,6 +62,8 @@ async def collect_prices(
             # 그대로 저장하면 수익률 계산이 오염되므로 버린다.
             df = df.dropna(subset=["Open", "High", "Low", "Close"])
             df = df.fillna({"Volume": 0})
+            if unclosed_from is not None:
+                df = df[[ts.date() < unclosed_from for ts in df.index]]
             if df.empty:
                 skipped += 1
                 continue

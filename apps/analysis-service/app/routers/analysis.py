@@ -68,6 +68,11 @@ async def generate_signals(body: GenerateSignalsRequest, db: AsyncSession = Depe
         .where(Market.code == body.market, Stock.is_active == True)
     )
     stocks = result.scalars().all()
+    # 위 조회로 열린 트랜잭션을 바로 닫는다. 채점 내내 'idle in transaction' 으로 두면
+    # Neon 이 5분(idle_in_transaction_session_timeout) 뒤 연결을 끊어, 채점이 5분을
+    # 넘긴 날만 세션 정리 단계에서 500 이 났다(US 10-20 17분·10-23 8분 — 성공한 날은 3분).
+    # expire_on_commit=False 라 stocks 속성은 그대로 쓸 수 있다.
+    await db.commit()
 
     # 한정 동시성 — 작업마다 독립 세션(AsyncSession 은 동시 사용 불가).
     # 스코어링은 종목별 순수 함수라 결과는 순차 처리와 동일하다.
