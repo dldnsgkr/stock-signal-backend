@@ -707,16 +707,19 @@ export class PipelineProcessor {
       if (Number(bad?.n ?? 0) > 0) problems.push(`0 이하 종가 ${Number(bad!.n)}건`);
     }
 
-    // 4. 벤치마크 지수 — 없으면 평가 시 알파가 전부 비어버린다
+    // 4. 벤치마크 지수 — **경고만.** EW_INDEX 는 성과 평가(알파) 전용이고 채점에는 안 쓰인다.
+    // 평가 job 도 읽기 전에 price_daily 에서 다시 만든다. 중단 사유로 두면 평가가 며칠
+    // 밀렸을 때 시그널까지 선다(2026-12-02 KR 이 '5일 미갱신' 으로 두 번 막혔다 —
+    // 11-30 Neon 접속 장애 + evaluate cron 지연의 연쇄). 수급과 같은 원칙이다.
     const benchmark = BENCHMARK_INDICATOR;
     const bench = await this.prisma.macroIndicator.findFirst({
       where: { marketCode: market, indicatorType: benchmark },
       orderBy: { observedAt: 'desc' },
       select: { observedAt: true },
     });
-    if (!bench) problems.push(`벤치마크(${benchmark}) 지수 없음`);
+    if (!bench) warnings.push(`벤치마크(${benchmark}) 지수 없음`);
     else if (Date.now() - bench.observedAt.getTime() > 5 * dayMs) {
-      problems.push(`벤치마크(${benchmark}) ${Math.floor((Date.now() - bench.observedAt.getTime()) / dayMs)}일 미갱신`);
+      warnings.push(`벤치마크(${benchmark}) ${Math.floor((Date.now() - bench.observedAt.getTime()) / dayMs)}일 미갱신`);
     }
 
     // 5. KR 수급 신선도 — **경고만.** 수급은 점수 미반영(적재 전용·/flow 표시)이라
