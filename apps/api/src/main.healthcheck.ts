@@ -94,16 +94,18 @@ class HealthCheckRunner {
       }
     }
 
-    // 3) Neon 무료 한도 — 512MB 를 넘으면 쓰기가 막혀 파이프라인이 통째로 멈춘다
+    // 3) Neon 무료 한도 — 프로젝트당 1GB(2026-12-04 콘솔·공식 문서 확인. 이전 가정 512MB 는 낡았다).
+    // 넘으면 쓰기가 막혀 파이프라인이 통째로 멈춘다. Neon 집계는 pg_database_size 보다
+    // 50MB 가량 크게 잡히므로(477MB 일 때 콘솔 525MB) 경고선은 여유를 두고 850MB.
     type SizeRow = { bytes: bigint };
     const [sz] = await this.prisma.$queryRaw<SizeRow[]>`SELECT pg_database_size(current_database()) AS bytes`;
     const mb = Number(sz.bytes) / 1024 / 1024;
-    this.logger.log(`DB 용량 ${mb.toFixed(0)}MB / 512MB`);
-    if (mb > 480) {
+    this.logger.log(`DB 용량 ${mb.toFixed(0)}MB / 1024MB`);
+    if (mb > 850) {
       await this.alert.send({
         type: 'warning',
         title: 'DB 용량 한도 임박',
-        detail: `Neon ${mb.toFixed(0)}MB / 512MB — neon-retention.sql 의 보존 창을 줄일 것(추천 90→75일 등)`,
+        detail: `Neon ${mb.toFixed(0)}MB / 1024MB — neon-retention.sql 의 보존 창을 줄일 것(추천 90→75일 등)`,
       });
       alerts++;
     }
