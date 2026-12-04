@@ -10,6 +10,7 @@ import { EmailService, SellSignalPayload } from '../alert/email.service';
 import { PushService } from '../alert/push.service';
 import { AlertService } from '../alert/alert.service';
 import { SubscriptionService } from '../subscriptions/subscription.service';
+import { isSessionAlreadyScored } from './session-guard';
 
 // 벤치마크 = 동일가중 유니버스 지수 (macro_indicators.indicator_type, 시장은 market_code 로 구분).
 //
@@ -749,7 +750,7 @@ export class PipelineProcessor {
   }
 
   @Process({ name: 'run', concurrency: 2 })
-  async handleRunPipeline(job: Job<{ market: string; currentStep?: string }>) {
+  async handleRunPipeline(job: Job<{ market: string; currentStep?: string; skipIfSessionScored?: boolean }>) {
     const { market } = job.data;
     this.logger.log(`Pipeline starting for ${market}`);
 
@@ -827,6 +828,32 @@ export class PipelineProcessor {
       this.logger.warn(`[Pipeline] Data contract warnings for ${market}: ${warnings.join(' · ')}`);
     }
     this.logger.log(`[Pipeline] Data contract OK for ${market}`);
+
+    // Phase 2.6: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
+    // 수집을 마친 뒤에도 최신 가격일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
+    // 수집은 이미 끝났으므로 뉴스·재무·거시는 평소대로 쌓인다. 근거: session-guard.ts
+    if (job.data.skipIfSessionScored) {
+      const [latest] = await this.prisma.$queryRaw<{ d: Date | null }[]>`
+        SELECT MAX(p.date) AS d FROM price_daily p
+        JOIN stocks s ON s.id = p.stock_id
+        JOIN markets m ON m.id = s.market_id
+        WHERE m.code = ${market}
+      `;
+      const lastRun = await this.prisma.recommendationRun.findFirst({
+        where: { marketCode: market },
+        orderBy: { executedAt: 'desc' },
+        select: { executedAt: true },
+      });
+      if (isSessionAlreadyScored(market, latest?.d ?? null, lastRun?.executedAt ?? null)) {
+        const session = latest!.d!.toISOString().slice(0, 10);
+        this.logger.warn(
+          `[Pipeline] ${market} 최신 세션 ${session} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
+          `— 새 봉 없음(휴장일로 판단), 시그널·SELL 생성을 건너뜀`,
+        );
+        await safeProgress(job, 100);
+        return { market, done: true, skipped: 'session-already-scored', session };
+      }
+    }
 
     // Phase 3: 추천 시그널 생성
     try { await job.update({ market, currentStep: 'recommendations' }); } catch {}
