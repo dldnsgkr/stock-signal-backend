@@ -5,10 +5,14 @@ name: healthcheck
 
 on:
   schedule:
-    # 평일 20:07 KST. US 런이 03:13 UTC(다음날 새벽)로 옮겨가서, 아침에 돌면 화요일마다
-    # 월요일 세션 런이 아직 없어 '2영업일 미실행' 오경보가 난다. 저녁이면 KR·US 당일분 이후다.
+    # 평일 20:07 KST — 파이프라인(KR UTC 08시대 / US UTC 09시대, Vercel Cron) 이후.
+    # 아침에 돌면 당일 런이 아직 없어 '2영업일 미실행' 오경보가 난다.
     - cron: '7 11 * * 1-5'
   workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read   # 파이프라인 성공 런 조회 (휴장일 판정)
 
 jobs:
   check:
@@ -23,6 +27,20 @@ jobs:
         env:
           NEON_URL: ${{ secrets.NEON_DATABASE_URL }}
         run: echo "DATABASE_URL=${NEON_URL/-pooler/}" >> "$GITHUB_ENV"
+      - name: 최근 파이프라인 성공 런 날짜 (휴장일 판정용)
+        # 파이프라인이 성공으로 끝났는데 시그널이 없는 날 = 휴장일(새 봉이 없어 채점을 건너뜀).
+        # 그런 날을 '연속 미실행' 에서 빼려고 성공 런의 날짜(UTC)를 넘긴다. 제목은 pipeline.yml 의
+        # run-name. 조회가 실패하면 빈 값 — 헬스체크는 예전처럼 전부 미실행으로 센다.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for M in KR US; do
+            DATES=$(gh run list -R "$GITHUB_REPOSITORY" --workflow pipeline.yml --status success --limit 80 \
+              --json createdAt,displayTitle \
+              --jq "[.[] | select(.displayTitle == \"pipeline $M run-pipeline\") | .createdAt[0:10]] | unique | join(\",\")" || true)
+            echo "$M 파이프라인 성공일: ${DATES:-없음}"
+            echo "PIPELINE_OK_DATES_$M=$DATES" >> "$GITHUB_ENV"
+          done
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

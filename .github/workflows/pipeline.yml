@@ -5,6 +5,9 @@
 # 필요 secrets: NEON_DATABASE_URL (필수), KRX_ID/KRX_PW (KR 수급),
 #               VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY/VAPID_SUBJECT (웹푸시 — 없으면 푸시만 비활성)
 name: pipeline
+# 제목에 시장·작업을 넣는다 — healthcheck 가 '그날 전체 파이프라인이 성공했는가' 를 이 제목으로
+# 찾고(휴장일 판정), 관리자 화면 실행 이력도 여기서 시장을 읽는다. 형식을 바꾸면 둘 다 볼 것.
+run-name: pipeline ${{ inputs.market }} ${{ inputs.job }}
 
 on:
   # ⚠️ schedule 트리거는 없앴다(2026-12-03). GitHub cron 이 3~7시간 → 8~10시간 → 13~23시간까지

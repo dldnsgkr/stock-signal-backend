@@ -16,9 +16,28 @@ const SIGNAL_DANGER_HOURS = 72;
 const PRICE_DANGER_DAYS = 5;
 const STREAK_ALERT_DAYS = 2;
 
-/** 두 날짜 사이의 영업일 수(주말 제외). 시작일 다음날부터 끝일까지 센다. */
-function businessDaysBetween(from: Date, to: Date): number {
-  let n = 0;
+/** YYYY-MM-DD (UTC) */
+const ymd = (d: Date) => d.toISOString().slice(0, 10);
+
+/**
+ * 휴장일 판정 — 그날 파이프라인 워크플로가 **성공으로 끝났는데 시그널이 없으면** 휴장일이다.
+ * 파이프라인은 휴장일에 새 봉이 없으면 시그널 생성을 건너뛰고 성공으로 끝난다(session-guard.ts).
+ * 게이트·수집·채점 실패는 워크플로가 실패로 끝나므로 여기 안 잡힌다. 달력이 필요 없다.
+ * healthcheck.yml 이 GitHub API 로 성공 런 날짜를 뽑아 PIPELINE_OK_DATES_<시장> 에 쉼표로 넣는다.
+ * 값이 없으면(조회 실패 포함) 빈 집합 — 예전처럼 전부 미실행으로 센다(알리는 쪽으로 실패).
+ */
+function pipelineOkDates(market: string): Set<string> {
+  const raw = process.env[`PIPELINE_OK_DATES_${market}`] ?? '';
+  return new Set(raw.split(',').map((x) => x.trim()).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(x)));
+}
+
+/**
+ * 두 날짜 사이의 영업일(주말 제외)을 시작일 다음날부터 끝일까지 훑어,
+ * 파이프라인이 성공한 날(excused)과 그렇지 않은 날(missed)로 나눠 센다.
+ */
+function businessDaysBetween(from: Date, to: Date, okDates: Set<string> = new Set()): { missed: number; excused: number } {
+  let missed = 0;
+  let excused = 0;
   const d = new Date(from);
   d.setUTCHours(0, 0, 0, 0);
   const end = new Date(to);
@@ -26,9 +45,11 @@ function businessDaysBetween(from: Date, to: Date): number {
   while (d < end) {
     d.setUTCDate(d.getUTCDate() + 1);
     const wd = d.getUTCDay();
-    if (wd !== 0 && wd !== 6) n++;
+    if (wd === 0 || wd === 6) continue;
+    if (okDates.has(ymd(d))) excused++;
+    else missed++;
   }
-  return n;
+  return { missed, excused };
 }
 
 @Injectable()
@@ -56,7 +77,10 @@ class HealthCheckRunner {
         await this.alert.send({ type: 'error', title: '파이프라인 성공 이력 없음', market, detail: '추천 런이 한 번도 기록되지 않았습니다' });
         alerts++;
       } else {
-        const days = businessDaysBetween(lastRun.executedAt, now);
+        // 휴장일(파이프라인은 성공했는데 새 세션이 없던 날)은 미실행으로 세지 않는다 —
+        // 연휴(12-31~1-1, 설·추석)마다 '연속 미실행' 오경보가 나면 진짜 경보까지 무시하게 된다.
+        const { missed: days, excused } = businessDaysBetween(lastRun.executedAt, now, pipelineOkDates(market));
+        if (excused > 0) this.logger.log(`${market} 휴장으로 판단한 영업일 ${excused}일 (파이프라인 성공·새 세션 없음)`);
         if (days >= STREAK_ALERT_DAYS) {
           const sev = days >= 5 ? '🚨 심각' : days >= 3 ? '⚠️ 지속' : '주의';
           await this.alert.send({
@@ -69,7 +93,8 @@ class HealthCheckRunner {
           alerts++;
         } else {
           const ageH = Math.round((now.getTime() - lastRun.executedAt.getTime()) / 3600000);
-          if (ageH > SIGNAL_DANGER_HOURS) {
+          // 휴장이 낀 구간은 시간 기준으로도 길어지는 게 정상이다(연휴 + 주말)
+          if (ageH > SIGNAL_DANGER_HOURS && excused === 0) {
             await this.alert.send({ type: 'error', title: '시그널 미갱신', market, detail: `${ageH}시간 미업데이트 — 파이프라인 확인 필요` });
             alerts++;
           }
