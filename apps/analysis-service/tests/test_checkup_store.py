@@ -26,6 +26,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
+from app.collectors.dart_math import Fin
 from app.collectors.financial_collector import _upsert_shares
 from app.engine import checkup_store, run_cache
 from app.engine.checkup import EPOCH, Listed, Raw
@@ -388,3 +389,15 @@ async def test_us_shares_are_saved_with_the_report_currency(db):
     assert await one(db, get) == ("OK", 200, date(2026, 1, 1), "TWD")
     await _upsert_shares(db, 1, {"marketCap": 9000, "currentPrice": 30, "financialCurrency": "USD"})
     assert await one(db, get) == ("OK", 300, date.today(), "USD")
+
+
+# ── 한국 재무 넣기 ──────────────────────────────────────────
+@in_db
+async def test_kr_financials_upsert_replaces_same_quarter(db):
+    fin = Fin("000010", date(2026, 9, 30), 3, date(2026, 11, 29), -5.0, 40.0, 50.0, 80.0, 100.0, None)
+    assert await checkup_store.save_kr_financials(db, [fin, fin._replace(code="0126Z0")]) == 2
+    await db.execute(text("UPDATE kr_financials SET updated_at = '2026-01-01'"))
+    await checkup_store.save_kr_financials(db, [fin._replace(net_income_ttm=7.0, capital=None)])     # 회사가 보고서를 고쳐 냈다
+    get = "SELECT net_income_ttm, equity, capital, available_from, updated_at > '2026-01-01' FROM kr_financials WHERE code = :c"
+    assert await rows(db, get, c="000010") == [(7, 40, None, date(2026, 11, 29), True)]
+    assert await rows(db, get, c="0126Z0") == [(-5, 40, 100, date(2026, 11, 29), False)]

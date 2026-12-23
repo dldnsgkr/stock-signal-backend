@@ -1,7 +1,10 @@
 """DART 재무정보 일괄 파일 해석. 글은 손으로 만든 것이다(실제 회사 값이 아니다)."""
+import zipfile
 from datetime import date
 
-from app.collectors.dart_math import derive, parse, pick_files
+import pytest
+
+from app.collectors.dart_math import derive, parse, pick_files, read_zip
 
 HEAD = ["재무제표종류", "종목코드", "회사명", "시장구분", "업종", "업종명", "결산월",
         "결산기준일", "보고서종류", "통화", "항목코드", "항목명"]
@@ -55,6 +58,26 @@ def test_sheet_without_cumulative_column_has_no_previous():
     # 은행·보험·증권 양식에는 '누적' 칸이 없다. 전년 같은 기간을 모르면 네 분기 합을 만들 수 없다
     (i,) = parse(Q3_FILE, COMPREHENSIVE, sheet(Q3_BANK, row(OWNER, "500", "600", "700", "")))
     assert (i.current, i.prev_cumulative) == (500.0, None)
+
+
+def zipped(path, sheets):
+    """실제 파일처럼 안쪽 이름과 글이 모두 cp949 인 압축. 이름표가 없어 파이썬은 이름을 cp437 로 읽는다"""
+    with zipfile.ZipFile(path, "w") as z:
+        for name, text in sheets.items():
+            z.writestr(name.encode("cp949").decode("cp437"), text.encode("cp949"))
+    return path
+
+
+def test_read_zip_tells_consolidated_sheets_by_korean_name(tmp_path):
+    path = zipped(tmp_path / Q3_FILE, {INCOME: sheet(Q3_PL, row(TOTAL, "1", "2", "3", "4", "", "")),
+                                       INCOME_CON: sheet(Q3_PL, row(TOTAL, "5", "6", "7", "8", "", ""))})
+    assert {i.consolidated: i.current for i in read_zip(path)} == {False: 2.0, True: 6.0}
+
+
+def test_changed_header_is_an_error():
+    """머리줄이 바뀌면 조용히 건너뛰지 않는다 — 적자 항목이 통째로 '확인 못 함' 이 되고도 모르게 된다"""
+    with pytest.raises(ValueError, match="당기"):
+        parse(Q3_FILE, INCOME, sheet(HEAD + ["이번 분기", "지난 분기"], row(TOTAL, "1", "2")))
 
 
 def test_annual_uses_current_year():

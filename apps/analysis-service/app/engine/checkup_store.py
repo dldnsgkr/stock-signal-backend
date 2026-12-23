@@ -21,6 +21,11 @@ SCORE_SESSIONS = 60       # 산 날부터 세는 거래일
 USUAL_RUNS, USUAL_MIN = 20, 5
 FIN_STALE_DAYS = 14       # 한국 재무는 매주 갱신한다
 
+FIN_COLUMNS = {
+    "code": "text", "period_end": "date", "quarter": "int", "available_from": "date",
+    "net_income_ttm": "numeric", "equity": "numeric", "total_equity": "numeric", "assets": "numeric",
+    "capital": "numeric", "capital_common": "numeric",
+}
 CHECK_COLUMNS = {
     "stock_id": "int", "session_date": "date", "market": "text", "run_id": "int", "vol_grade": "int",
     "reasons": "text[]", "new_reasons": "text[]", "unknown": "text[]", "reason_count": "int",
@@ -126,6 +131,15 @@ async def _last_ok(db: AsyncSession, market: str, before: date = date.max) -> da
     ((day,),) = await _rows(db, "SELECT max(session_date) FROM check_runs WHERE market = :market AND status = 'OK' AND session_date < :before",
                             market=market, before=before)
     return day
+
+
+async def save_kr_financials(db: AsyncSession, fins: list[Fin]) -> int:
+    """회사 × 분기를 넣는다. 이미 있으면 새 값으로 바꾼다(회사가 보고서를 고쳐 내기도 한다)"""
+    values = ", ".join(f"{c} = excluded.{c}" for c in FIN_COLUMNS if c not in ("code", "period_end", "quarter"))
+    await db.execute(text(f"""{_insert("kr_financials", FIN_COLUMNS)}
+        ON CONFLICT (code, period_end, quarter) DO UPDATE SET {values}, updated_at = now()"""), {"rows": _json([f._asdict() for f in fins])})
+    await db.commit()
+    return len(fins)
 
 
 # ── 저장 ────────────────────────────────────────────────────

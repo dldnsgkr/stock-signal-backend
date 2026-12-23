@@ -12,7 +12,6 @@ import csv
 import gzip
 import json
 import sys
-import zipfile
 from datetime import date, timedelta
 from multiprocessing import Pool
 from pathlib import Path
@@ -20,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.collectors.dart_math import derive, parse  # noqa: E402
+from app.collectors.dart_math import derive, read_zip  # noqa: E402
 from app.engine.checkup import (  # noqa: E402
     EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, Listed, Raw, build_panel, evaluate, is_common,
 )
@@ -53,18 +52,6 @@ def read(job: tuple[str, str]) -> tuple[Raw, str | None] | None:
     return Raw(symbol, days, close[first], adj[first], volume[first], splits), r["meta"].get("instrumentType")
 
 
-def read_dart(path: str) -> list:
-    items = []
-    with zipfile.ZipFile(path) as z:
-        for info in z.infolist():
-            try:
-                name = info.filename.encode("cp437").decode("cp949")
-            except UnicodeError:
-                name = info.filename
-            items += parse(Path(path).name, name, z.read(info).decode("cp949", "ignore"))
-    return items
-
-
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--archive", type=Path, required=True)
@@ -77,9 +64,9 @@ def main() -> int:
     with Pool(8) as pool:
         got = [x for x in pool.map(read, [(str(f), market) for f in files], chunksize=40) if x and len(x[0].days) >= SKIPPED_BY_TEST]
         if kr:
-            zips = [str(f) for f in sorted((root / "dl/dart").glob("20*Q_*.zip")) if f.name[:7] >= "2023_4Q"]
+            zips = [f for f in sorted((root / "dl/dart").glob("20*Q_*.zip")) if f.name[:7] >= "2023_4Q"]
             fins = {}
-            for f in derive(i for part in pool.map(read_dart, zips) for i in part):
+            for f in derive(i for part in pool.map(read_zip, zips) for i in part):
                 fins.setdefault(f.code, []).append(f)
     if kr:
         with open(root / "dl/list/krx_2026-12-21.csv", encoding="utf-8-sig") as f:

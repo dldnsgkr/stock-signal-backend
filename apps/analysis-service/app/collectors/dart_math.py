@@ -5,7 +5,9 @@ DART 재무정보 일괄 파일(opendart.fss.or.kr) 해석 — 네트워크·DB�
 여기 식이 달라지면 화면의 '100개 중 몇 개' 가 거짓이 된다 — 고치면 scripts/checkup_parity.py 를 다시 돌릴 것.
 """
 import re
+import zipfile
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Iterable, NamedTuple
 
 # 항목 코드(ifrs / ifrs-full / dart 접두어는 뗀다) → 우리가 부르는 이름
@@ -68,6 +70,8 @@ def _columns(header: list[str], is_balance: bool) -> tuple[int, int | None]:
     """(당기 칸, 전년 같은 기간 누적 칸). 분기 손익은 '3개월' 이 아니라 '누적' 을 쓴다"""
     names = [h.strip() for h in header]
     current = [i for i, h in enumerate(names) if i > 11 and h.startswith("당기")]
+    if not current:
+        raise ValueError(f"머리줄에 '당기' 칸이 없음 — DART 파일 형식이 바뀌었는지 볼 것: {names[:16]}")
     if is_balance:
         return current[0], None
     previous = [i for i, h in enumerate(names) if i > 11 and h.startswith("전기") and "누적" in h]
@@ -100,6 +104,19 @@ def parse(file_name: str, inner_name: str, text: str) -> list[Item]:
             continue
         items.append(Item(code, end, int(quarter), consolidated, known[match.group(1)], value,
                           _number(cells, previous), rank))
+    return items
+
+
+def read_zip(path: Path) -> list[Item]:
+    """내려받은 압축 파일 하나. 안쪽 파일 이름의 '연결'·'포괄' 로 표의 종류를 가린다"""
+    items = []
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            try:
+                name = info.filename.encode("cp437").decode("cp949")
+            except UnicodeError:
+                name = info.filename
+            items += parse(path.name, name, z.read(info).decode("cp949", "ignore"))
     return items
 
 
