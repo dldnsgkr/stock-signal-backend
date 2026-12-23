@@ -20,7 +20,7 @@ jobs:
           python - <<'PY'
           import io, re, time, zipfile, httpx
           base = "https://opendart.fss.or.kr"; page = base + "/disclosureinfo/fnltt/dwld/main.do"
-          for agent in ("Mozilla/5.0", None):
+          for agent in ("Mozilla/5.0 (compatible; python-httpx/0.28.1) Chrome/143.0",):
               t = time.time()
               try:
                   with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": agent} if agent else {}) as c:
