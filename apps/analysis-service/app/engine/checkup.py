@@ -1,0 +1,346 @@
+"""
+종목 점검 계산(check_v1) — numpy 만 쓴다. 네트워크·DB·pandas 를 타지 않는다(CI 가 numpy 만 설치한다).
+
+2016~2026년 자료로 시험해 합격한 규칙을 그대로 옮긴 것이다. 정의와 근거는 워크스페이스
+`docs/superpowers/specs/2026-12-22-stock-checkup-design.md` 5장·7장, 시험 코드는
+`~/stock-signal-archive/longterm-20261222/code/`(base.py flags.py us_base.py us_run.py).
+
+⚠️ 식을 고치면 화면의 '100개 중 몇 개' 가 거짓이 된다. 고친 뒤에는 scripts/checkup_parity.py 가
+   여전히 '다름 0' 이어야 하고, 정의 자체를 바꾸려면 새로 시험한 뒤 check_v2 로 올린다.
+"""
+import re
+from dataclasses import dataclass
+from datetime import date
+from typing import NamedTuple, Sequence
+
+import numpy as np
+
+from app.collectors.dart_math import Fin
+
+RULE_VERSION = "check_v1"
+# 시장마다 시험에 합격한 일곱 개. 이 순서로 저장하고 보여 준다
+REASONS = {
+    "KR": ("VOLATILE", "LOSS", "PRICEY", "SPIKE", "HALF", "DILUTION", "NEW"),
+    "US": ("VOLATILE", "DOWNTREND", "SPIKE", "PLUNGE", "VOLUME", "HALF", "NEW"),
+}
+MIN_TURNOVER = {"KR": 1e9, "US": 5e6}      # 최근 20거래일 평균 거래대금(원, 달러)
+MIN_SESSIONS = 20                          # 첫 거래일부터 이만큼 지나야 대상
+YEAR = 252
+FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
+
+# 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
+LOST_VOLUME = {"KR": 0.5, "US": 0.25}      # 시장 거래대금이 직전 20거래일 중앙값의 이 비율 미만
+MAX_REPEATED = 0.20                        # 종가가 전날과 똑같은 대상 종목 비율
+MAX_MISSING = 0.05                         # 직전 거래일에 있던 시세가 기준일에 없는 비율
+MAX_DISAGREE = 0.02                        # 거래소 목록과 등락률이 3%p 넘게 다른 대상 종목 비율
+LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
+
+EPOCH = date(1970, 1, 1)
+_RATIOS = np.array([2, 3, 4, 5, 8, 10, 15, 20, 25, 30, 50, 100.0])
+
+
+class Raw(NamedTuple):
+    """한 종목이 이번 실행에서 받은 그대로. 날짜는 거래소 현지 날짜(1970-01-01 부터의 일수), 오름차순"""
+    symbol: str
+    days: np.ndarray
+    close: np.ndarray      # 분할만 조정한 종가
+    adj: np.ndarray        # 분할·배당을 조정한 종가
+    volume: np.ndarray
+    splits: tuple[tuple[int, float], ...]   # (날짜, 새 주식 수 ÷ 옛 주식 수), 날짜순
+
+
+class Listed(NamedTuple):
+    """거래소 목록 한 줄. 마감 전 목록은 종가와 등락률이 비어 있다"""
+    shares: float
+    close: float | None
+    change: float | None   # 0.0421 꼴
+
+
+@dataclass
+class Panel:
+    """거래일(T) × 종목(N) 행렬. 빈 날은 앞 값으로 채운다"""
+    market: str
+    days: np.ndarray
+    symbols: list[str]
+    close: np.ndarray      # 분할만 조정, 가격 정리 뒤
+    adj: np.ndarray        # 분할·배당 조정, 가격 정리 뒤
+    ret: np.ndarray        # adj 의 일별 수익률
+    volume: np.ndarray     # 빠진 거래량을 메운 뒤
+    turnover: np.ndarray
+    present: np.ndarray    # 그날 시세를 실제로 받았는가
+    first: np.ndarray
+    lost: np.ndarray       # 거래량이 통째로 빠진 날인가 [T]
+    splits: list[tuple[tuple[int, float], ...]]
+
+
+@dataclass
+class Result:
+    session: int
+    status: list[str]      # OK LOW_TURNOVER TOO_NEW HALTED NOT_COMMON PRICE_CHECK NO_DATA
+    vol_grade: np.ndarray  # 1~5, 대상이 아니면 0
+    reasons: list[list[str]]
+    unknown: list[list[str]]
+    loss_two_years: np.ndarray
+    facts: dict[str, np.ndarray]
+    hold: list[str]        # 비어 있으면 내보낸다
+    notes: list[str]       # 운영 알림에 적을 말
+
+
+def is_common(market: str, symbol: str, name: str, kind: str | None) -> bool:
+    """보통주인가. 한국은 코드와 이름으로, 미국은 야후가 준 종류로 가린다"""
+    if market == "KR":
+        return bool(re.fullmatch(r"[0-8A-Z][0-9A-Z]{4}0", symbol[:6])) and not re.search("스팩|기업인수목적", name)
+    return kind == "EQUITY"
+
+
+def rank_pct(x: np.ndarray) -> np.ndarray:
+    """작은 것부터의 순위 ÷ 개수. 같은 값은 평균 순위, NaN 은 뺀다 — pandas 의 rank(pct=True) 와 같다"""
+    out = np.full(len(x), np.nan)
+    ok = ~np.isnan(x)
+    if ok.any():
+        _, inverse, counts = np.unique(x[ok], return_inverse=True, return_counts=True)
+        out[ok] = (np.cumsum(counts) - (counts - 1) / 2)[inverse] / ok.sum()
+    return out
+
+
+# ── 행렬 만들기 ─────────────────────────────────────────────
+def _forward_fill(x: np.ndarray) -> np.ndarray:
+    row = np.where(np.isnan(x), 0, np.arange(len(x))[:, None])
+    np.maximum.accumulate(row, axis=0, out=row)
+    return np.take_along_axis(x, row, axis=0)
+
+
+def _find_lost_days(turnover: np.ndarray, market: str) -> np.ndarray:
+    """시장 전체 거래대금이 갑자기 꺼진 날 = 야후가 거래량을 빠뜨린 날"""
+    lost = np.zeros(len(turnover), bool)
+    for t in range(10, len(turnover)):
+        lost[t] = turnover[t] < LOST_VOLUME[market] * np.median(turnover[max(0, t - 20):t])
+    return lost
+
+
+def _fix_kr(q: float, day: int, traded_before: bool, splits) -> float | None:
+    """하루 31% 를 넘는 움직임. 상·하한가가 30% 라 전날 거래가 있었다면 자료 오류다"""
+    if traded_before:
+        return 1 / q
+    for d, x in splits:
+        if abs(d - day) <= 60 and abs(np.log(x)) > .26 and abs(np.log(q * x)) < .45:
+            return x                       # 거래 정지 중에 병합·분할했는데 가격에 반영되지 않았다
+    if min(np.min(np.abs(q / _RATIOS - 1)), np.min(np.abs(q * _RATIOS - 1))) < .03:
+        return 1 / q
+    return None                            # 거래 재개 뒤의 진짜 급변
+
+
+def _fix_us(q: float, day: int, splits) -> float | None:
+    """2배 이상·절반 이하 움직임 가운데 분할로 설명되는 것"""
+    for d, x in splits:
+        if abs(d - day) <= 10 and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
+            return min((x, 1 / x), key=lambda k: abs(np.log(q * k)))
+    up = q if q >= 1 else 1 / q
+    n = round(up)
+    if n >= 2 and abs(up / n - 1) <= .03:
+        return 1 / n if q >= 1 else n
+    return None
+
+
+def build_panel(market: str, raws: Sequence[Raw]) -> Panel:
+    raws = sorted((r for r in raws if len(r.days)), key=lambda r: r.symbol)
+    if not raws:
+        raise ValueError("받은 시세가 없습니다")
+    # 거래일 = 값이 있는 종목 수가 앞뒤 60칸 최대의 절반 이상인 날
+    days, count = np.unique(np.concatenate([r.days for r in raws]), return_counts=True)
+    days = days[[count[i] >= .5 * count[max(0, i - 60):i + 61].max() for i in range(len(days))]]
+    T, N = len(days), len(raws)
+    close, adj, volume = (np.full((T, N), np.nan) for _ in range(3))
+    for j, r in enumerate(raws):
+        i = np.searchsorted(days, r.days)
+        ok = i < T
+        ok[ok] = days[i[ok]] == r.days[ok]
+        close[i[ok], j], adj[i[ok], j], volume[i[ok], j] = r.close[ok], r.adj[ok], r.volume[ok]
+    present = ~np.isnan(adj)
+    keep = present.any(0)                  # 거래일로 인정된 날에 값이 하나도 없는 종목은 뺀다
+    raws = [r for r, k in zip(raws, keep) if k]
+    close, adj, volume, present = close[:, keep], adj[:, keep], np.nan_to_num(volume[:, keep]), present[:, keep]
+    first = np.argmax(present, 0)
+    close, adj = _forward_fill(close), _forward_fill(adj)
+
+    lost = _find_lost_days(np.nansum(close * volume, 1), market)
+    good = np.where(~lost)[0]
+    for t in np.where(lost)[0]:            # 빠진 거래량은 앞뒤 거래일 평균으로 메운다
+        i = np.searchsorted(good, t)
+        before, after = good[max(i - 1, 0)], good[min(i, len(good) - 1)]
+        k = (volume[t] == 0) & (volume[before] > 0) & (volume[after] > 0)
+        volume[t, k] = (volume[before, k] + volume[after, k]) / 2
+    turnover = close * volume
+
+    ret = np.vstack([np.full(len(raws), np.nan), adj[1:] / adj[:-1] - 1])
+    move = np.nan_to_num(ret)
+    fix = np.ones_like(ret)
+    for t, j in zip(*np.where(np.abs(move) > .31 if market == "KR" else (move >= 1) | (move <= -.5))):
+        q, day, splits = 1 + ret[t, j], int(days[t]), raws[j].splits
+        m = _fix_kr(q, day, volume[t - 1, j] > 0, splits) if market == "KR" else _fix_us(q, day, splits)
+        if m is not None:
+            fix[t, j] = m
+    ret = np.where(np.isnan(ret), 0, (1 + np.nan_to_num(ret)) * fix - 1)
+    # t 뒤의 보정을 모두 곱해 과거 가격을 지금 단위로 맞춘다. 마지막 날 값은 바뀌지 않는다
+    later = np.cumsum(np.log(fix[::-1]), 0)[::-1]
+    scale = np.vstack([np.exp(-later[1:]), np.ones(len(raws))])
+    return Panel(market, days, [r.symbol for r in raws], close * scale, adj * scale, ret, volume, turnover,
+                 present, first, lost, [r.splits for r in raws])
+
+
+# ── 한국 재무: 그날 알 수 있던 것만 ─────────────────────────
+def _known_on(fins: list[Fin], day: int) -> dict[str, float]:
+    """항목마다 가장 최근 분기의 값. fins 는 종료일 순서"""
+    out: dict[str, float] = {}
+    for f in fins:
+        end = (f.period_end - EPOCH).days
+        if (f.available_from - EPOCH).days > day or end < day - FIN_MAX_AGE_DAYS:
+            continue
+        for name in ("net_income_ttm", "equity", "total_equity", "assets"):
+            if getattr(f, name) is not None:
+                out[name] = getattr(f, name)
+                out["period_end"] = end
+    return out
+
+
+def _share_growth(fins: list[Fin], splits, day: int, day_before: int) -> float | None:
+    """주식 수가 몇 배가 됐나(분할·병합 몫은 뺀다). 자본금 비율로 구한다. 모르면 None"""
+    name = "capital" if any(f.capital is not None for f in fins) else "capital_common"
+    rows = [(f, getattr(f, name)) for f in fins if (getattr(f, name) or 0) > 0]
+    if len(rows) < 2:
+        return None
+    ends = np.array([(f.period_end - EPOCH).days for f, _ in rows])
+    capital = np.array([v for _, v in rows], float)
+    shares = capital.copy()
+    for d, x in splits:
+        i = int(np.searchsorted(ends, d, "left"))
+        if i == 0 or i >= len(ends) or x <= 0:
+            continue
+        jump = np.log(capital[i] / capital[i - 1])
+        if abs(jump) > .02 and abs(jump - np.log(x)) < abs(jump):
+            shares[:i] *= x                # 자본금이 분할 비율만큼 뛴 것 — 늘어난 게 아니다
+    known = np.maximum.accumulate([(f.available_from - EPOCH).days for f, _ in rows])
+    now, then = (int(np.searchsorted(known, d, "right")) - 1 for d in (day, day_before))
+    if then < 0 or ends[now] < day - FIN_MAX_AGE_DAYS:
+        return None
+    return float(shares[now] / shares[then])
+
+
+# ── 점검 ────────────────────────────────────────────────────
+def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
+             listing: dict[str, Listed] | None, fins: dict[str, list[Fin]] | None) -> Result:
+    """마지막 거래일의 점검 결과. common·shares 는 panel.symbols 순서"""
+    p, kr = panel, panel.market == "KR"
+    T, N = p.adj.shape
+    t = T - 1
+    if t < YEAR:
+        raise ValueError(f"거래일이 {T}일뿐입니다 — 1년치가 필요합니다")
+    age = t - p.first
+    blank = np.full(N, np.nan)
+    trading = p.present[t] & (p.volume[t] > 0)
+    turnover20 = np.where(age >= MIN_SESSIONS - 1, p.turnover[t - 19:t + 1].mean(0), np.nan)
+    has_shares = (shares > 0) if kr else np.ones(N, bool)   # 미국은 주식 수를 점검에 쓰지 않는다
+    eligible = common & trading & (age >= MIN_SESSIONS) & (turnover20 >= MIN_TURNOVER[p.market]) & has_shares
+    status = np.select(
+        [~common, ~p.present[t] | ~has_shares, ~trading, age < MIN_SESSIONS, ~eligible],
+        ["NOT_COMMON", "NO_DATA", "HALTED", "TOO_NEW", "LOW_TURNOVER"], "OK").tolist()
+
+    with np.errstate(all="ignore"):
+        volatility = np.log1p(np.maximum(p.ret[t - 19:t + 1], -.999)).std(0, ddof=1)
+        ret20 = np.where(age >= MIN_SESSIONS, p.adj[t] / p.adj[t - 20] - 1, np.nan)
+        from_high = np.where(age >= YEAR - 1, p.adj[t] / p.adj[t - YEAR + 1:t + 1].max(0) - 1, np.nan)
+        change = p.close[t] / p.close[t - 1] - 1
+    rank = lambda x: rank_pct(np.where(eligible, x, np.nan))
+    vol_rank = rank(volatility)
+    grade = np.where(eligible, np.minimum((np.nan_to_num(vol_rank) * 5 - 1e-9).astype(int), 4) + 1, 0)
+    everyone = np.ones(N, bool)
+    hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < 245}
+    known = dict.fromkeys(hit, everyone)
+
+    net_income, equity, total_equity, assets, period_end = (blank.copy() for _ in range(5))
+    two_years = np.zeros(N, bool)
+    if kr:
+        growth = blank.copy()
+        year_ago = max(int(np.searchsorted(p.days, p.days[t] - 365, "right")) - 1, 0)
+        for j, symbol in enumerate(p.symbols):
+            rows = (fins or {}).get(symbol[:6])
+            if not rows:
+                continue
+            now, then = _known_on(rows, int(p.days[t])), _known_on(rows, int(p.days[year_ago]))
+            net_income[j], equity[j], total_equity[j], assets[j], period_end[j] = (
+                now.get(k, np.nan) for k in ("net_income_ttm", "equity", "total_equity", "assets", "period_end"))
+            two_years[j] = now.get("net_income_ttm", 0) < 0 and then.get("net_income_ttm", 0) < 0
+            if p.first[j] <= year_ago:
+                g = _share_growth(rows, p.splits[j], int(p.days[t]), int(p.days[year_ago]))
+                growth[j] = np.nan if g is None else g
+        with np.errstate(all="ignore"):
+            price_to_book = np.where(equity > 0, shares * p.close[t] / equity, np.nan)
+        hit |= {"LOSS": net_income < 0, "PRICEY": rank(price_to_book) > .8, "DILUTION": growth >= 1.2}
+        known |= {"LOSS": ~np.isnan(net_income), "PRICEY": ~np.isnan(price_to_book), "DILUTION": ~np.isnan(growth)}
+    else:
+        with np.errstate(all="ignore"):
+            trend = np.where(age >= YEAR, p.adj[t - 21] / p.adj[t - YEAR] - 1, np.nan)
+            recent, usual = p.volume[t - 4:t + 1].mean(0), p.volume[t - 64:t - 4].mean(0)
+            burst = np.where(usual > 0, recent / usual >= 3, False)
+        hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": burst}
+        known |= {"DOWNTREND": ~np.isnan(trend), "VOLUME": age >= 65}
+
+    hold, notes = _inspect(p, eligible, change, listing, status)
+    codes = REASONS[p.market]
+    out = [s == "OK" for s in status]
+    return Result(
+        session=int(p.days[t]), status=status,
+        vol_grade=np.where(out, grade, 0),
+        reasons=[[c for c in codes if hit[c][j] and known[c][j]] if out[j] else [] for j in range(N)],
+        unknown=[[c for c in codes if not known[c][j]] if out[j] else [] for j in range(N)],
+        loss_two_years=two_years & np.array(out),
+        facts={"close": p.close[t], "change_pct": np.where(age >= 1, change, np.nan), "turnover20": turnover20,
+               "ret20": ret20, "from_high": from_high, "market_cap": shares * p.close[t],
+               "equity": equity, "total_equity": total_equity, "net_income_ttm": net_income,
+               "assets": assets, "fin_period_end": period_end},
+        hold=hold, notes=notes)
+
+
+def _inspect(p: Panel, eligible: np.ndarray, change: np.ndarray, listing: dict[str, Listed] | None,
+             status: list[str]) -> tuple[list[str], list[str]]:
+    """그날 자료를 믿을 수 있는가 (spec 7.3). 한 종목만 어긋나면 status 를 PRICE_CHECK 로 바꾼다"""
+    hold, notes = [], []
+    t, count = len(p.days) - 1, max(int(eligible.sum()), 1)
+    if p.lost[t]:
+        hold.append("시장 전체 거래량이 비어 있음")
+    repeated = float((p.close[t, eligible] == p.close[t - 1, eligible]).mean()) if eligible.any() else 0.0
+    if repeated > MAX_REPEATED:
+        hold.append(f"종가가 전날과 똑같은 종목 {repeated:.0%}")
+    before = p.present[t - 1]
+    missing = float((before & ~p.present[t]).sum() / max(before.sum(), 1))
+    if missing > MAX_MISSING:
+        hold.append(f"오늘 시세를 못 받은 종목 {missing:.0%}")
+    if p.market != "KR":
+        return hold, notes
+    rows = [(listing or {}).get(s) for s in p.symbols]
+    quoted = np.array([r.close if r and r.close else np.nan for r in rows])
+    stated = np.array([r.change if r and r.change is not None else np.nan for r in rows])
+    with np.errstate(all="ignore"):
+        same = np.nan_to_num(np.abs(p.close[t] / quoted - 1), nan=1.0) < LISTING_SAME
+        differs = eligible & (np.nan_to_num(np.abs(change - stated)) > LISTING_GAP)
+    if (same & eligible).sum() / count < LISTING_FRESH:
+        notes.append("거래소 목록이 없음" if not listing else "거래소 목록이 마감 전 것이라 비교하지 않음")
+        return hold, notes
+    if differs.sum() / count > MAX_DISAGREE:
+        hold.append(f"거래소와 등락률이 다른 종목 {differs.sum() / count:.0%}")
+    for j in np.where(differs)[0]:
+        status[j] = "PRICE_CHECK"
+    return hold, notes
+
+
+def outcome(panel: Panel, column: int, session: int, horizon: int = 60) -> tuple[int, float, float] | None:
+    """session 다음 거래일 종가에 샀다면: (산 날, 그 뒤 60거래일 안 최저, 60거래일 뒤).
+    아직 기간이 안 찼으면 None, 산 날 거래가 없었으면 값이 NaN"""
+    t = int(np.searchsorted(panel.days, session))
+    if t >= len(panel.days) or panel.days[t] != session or t + 1 + horizon >= len(panel.days):
+        return None
+    entry = panel.adj[t + 1, column]
+    if not panel.volume[t + 1, column] > 0 or np.isnan(entry):
+        return int(panel.days[t + 1]), float("nan"), float("nan")
+    path = panel.adj[t + 1:t + 2 + horizon, column] / entry - 1
+    return int(panel.days[t + 1]), float(path.min()), float(path[-1])
