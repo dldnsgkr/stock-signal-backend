@@ -27,6 +27,7 @@ MIN_TURNOVER = {"KR": 1e9, "US": 5e6}      # 최근 20거래일 평균 거래대
 MIN_SESSIONS = 20                          # 첫 거래일부터 이만큼 지나야 대상
 YEAR = 252
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
+HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
 # 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
 LOST_VOLUME = {"KR": 0.5, "US": 0.25}      # 시장 거래대금이 직전 20거래일 중앙값의 이 비율 미만
@@ -223,6 +224,9 @@ def _share_growth(fins: list[Fin], splits, day: int, day_before: int) -> float |
     now, then = (int(np.searchsorted(known, d, "right")) - 1 for d in (day, day_before))
     if then < 0 or ends[now] < day - FIN_MAX_AGE_DAYS:
         return None
+    for i in range(then + 1, now + 1):     # 분할 기록이 없는 때에 뛴 자본금은 무상증자였는지 알 수 없다
+        if ends[i - 1] < day - HISTORY_DAYS and abs(np.log(capital[i] / capital[i - 1])) > .02:
+            return None
     return float(shares[now] / shares[then])
 
 

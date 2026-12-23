@@ -21,10 +21,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.collectors.dart_math import derive, parse  # noqa: E402
-from app.engine.checkup import EPOCH, FIN_MAX_AGE_DAYS, REASONS, Listed, Raw, build_panel, evaluate, is_common  # noqa: E402
+from app.engine.checkup import (  # noqa: E402
+    EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, Listed, Raw, build_panel, evaluate, is_common,
+)
 
 SESSION = date(2026, 12, 21)
-HISTORY_DAYS = 600
 SKIPPED_BY_TEST = 30          # 시험 코드는 시세가 30일치 미만인 종목을 아예 뺐다. 순위가 밀리지 않게 여기서도 뺀다
 UTC_OFFSET = {"KR": 32400, "US": -18000}
 FACTS = {"turnover20": "turnover20", "ret20": "ret20", "from_high": "from_high", "close": "close",

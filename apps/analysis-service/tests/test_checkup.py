@@ -257,6 +257,22 @@ def test_old_capital_is_unknown():
     assert "DILUTION" not in r.unknown[j] + r.reasons[j]
 
 
+def test_capital_jump_before_our_split_history_is_unknown():
+    r, j = kr([fin(-601, capital=100), fin(-90, capital=250)])   # 무상증자였는지 알 길이 없다
+    assert "DILUTION" in r.unknown[j]
+    r, j = kr([fin(-700, capital=100), fin(-400, capital=250), fin(-90, capital=250)])
+    assert "DILUTION" in r.unknown[j]
+    r, j = kr([fin(-600, capital=100), fin(-90, capital=250)])
+    assert "DILUTION" in r.reasons[j]
+
+
+def test_flat_capital_before_our_split_history_is_still_known():
+    r, j = kr([fin(-700, capital=100), fin(-400, capital=100), fin(-90, capital=100)])
+    assert "DILUTION" not in r.unknown[j] and "DILUTION" not in r.reasons[j]
+    r, j = kr([fin(-700, capital=100), fin(-400, capital=100), fin(-90, capital=250)])
+    assert "DILUTION" in r.reasons[j]
+
+
 def test_one_quarter_of_capital_is_unknown():
     r, j = kr([fin(-90)])
     assert "DILUTION" in r.unknown[j]
