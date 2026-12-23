@@ -29,6 +29,8 @@ STOCK_CODE = re.compile(r"^[0-9A-Z]{6}$")
 MAX_DAYS_TO_ANNUAL = 300
 # 결산일 뒤 이만큼 지나야 '그날 알 수 있던 재무' 로 친다
 LAG_DAYS, ANNUAL_LAG_DAYS = 60, 100
+# 회사가 이만큼 있는 표에서 절반도 못 읽으면 형식이 바뀐 것으로 본다(2015~2026년 파일은 모두 90% 넘게 읽힌다)
+WORTH_CHECKING = 30
 
 
 class Item(NamedTuple):
@@ -86,10 +88,13 @@ def parse(file_name: str, inner_name: str, text: str) -> list[Item]:
     consolidated, rank = "연결" in inner_name, int("포괄" in inner_name)
     lines = text.split("\n")
     current, previous = _columns(lines[0].rstrip("\r").split("\t"), sheet == "BS")
-    items = []
+    items, listed = [], set()
     for line in lines[1:]:
         cells = line.rstrip("\r").split("\t")
-        if len(cells) < 13 or cells[9] != "KRW":
+        if len(cells) < 13:
+            continue
+        listed.add(cells[1])
+        if cells[9] != "KRW":
             continue
         match = ITEM_CODE.match(cells[10])
         code = cells[1].strip("[]")
@@ -104,6 +109,9 @@ def parse(file_name: str, inner_name: str, text: str) -> list[Item]:
             continue
         items.append(Item(code, end, int(quarter), consolidated, known[match.group(1)], value,
                           _number(cells, previous), rank))
+    read = len({i.code for i in items})
+    if len(listed) >= WORTH_CHECKING and read < len(listed) / 2:
+        raise ValueError(f"{inner_name}: 회사 {len(listed)}곳 가운데 {read}곳만 읽힘 — DART 파일 형식이 바뀌었는지 볼 것")
     return items
 
 

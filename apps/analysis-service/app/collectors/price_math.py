@@ -17,7 +17,7 @@ Bars = Mapping[str, np.ndarray]
 def db_rows(stock_id: int, bars: Bars, keep_from: date) -> list[dict]:
     """price_daily 행. 시가·고가·저가에 종가와 같은 조정 비율을 곱한다(yfinance auto_adjust=True 와 같은 값)"""
     prices = np.array([bars[k] for k in ("open", "high", "low", "close", "adj")], float)
-    keep = (bars["days"] >= (keep_from - EPOCH).days) & ~np.isnan(prices).any(0) & (prices[3] > 0)
+    keep = (bars["days"] >= (keep_from - EPOCH).days) & np.isfinite(prices).all(0) & (prices[3] > 0)
     open_, high, low, close, adj = prices[:, keep]
     ratio = adj / close
     volume = np.nan_to_num(bars["volume"][keep].astype(float))
@@ -30,7 +30,7 @@ def db_rows(stock_id: int, bars: Bars, keep_from: date) -> list[dict]:
 
 def raw_series(symbol: str, bars: Bars) -> Raw | None:
     """점검 계산이 쓰는 값. 시험 때처럼 종가와 조정 종가만 있으면 그날을 쓴다. 가격이 하나도 없으면 None"""
-    keep = (np.nan_to_num(bars["close"]) > 0) & (np.nan_to_num(bars["adj"]) > 0)
+    keep = np.isfinite(bars["close"]) & np.isfinite(bars["adj"]) & (bars["close"] > 0) & (bars["adj"] > 0)
     if not keep.any():
         return None
     # 분할은 가격이 빈 날(거래 정지 중)에 적혀 오기도 한다 — 빈 날을 버리기 전에 뽑는다

@@ -49,6 +49,18 @@ def test_reads_only_krw_rows_and_known_items():
     assert [(i.code, i.item) for i in parse(Q3_FILE, INCOME, text)] == [("000001", "total_income")]
 
 
+@pytest.mark.parametrize("read,listed,ok", [(20, 40, True), (19, 40, False), (0, 30, False), (0, 29, True)])
+def test_sheet_that_is_mostly_unreadable_is_an_error(read, listed, ok):
+    """형식은 새 파일부터 바뀐다. 못 읽은 채 성공으로 끝나면 옛 분기에 묶인 것을 아무도 모른다.
+    회사가 몇 안 되는 표(갓 나온 분기, 은행·보험)는 달러로 보고하는 회사만 있을 수도 있어 따지지 않는다"""
+    text = sheet(Q3_PL, *(row(TOTAL, "1", "2", "3", "4", "", "", code=f"[{i:06d}]", currency="KRW" if i < read else "원") for i in range(listed)))
+    if ok:
+        assert len(parse(Q3_FILE, INCOME, text)) == read
+    else:
+        with pytest.raises(ValueError, match=f"{listed}곳 가운데 {read}곳"):
+            parse(Q3_FILE, INCOME, text)
+
+
 def test_income_uses_cumulative_column():
     (i,) = parse(Q3_FILE, INCOME, sheet(Q3_PL, row(TOTAL, "10", "1,234", "20", "-5,678", "", "")))
     assert (i.current, i.prev_cumulative) == (1234.0, -5678.0)

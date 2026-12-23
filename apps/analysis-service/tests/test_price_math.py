@@ -31,6 +31,7 @@ def test_db_rows_keep_only_the_retention_window():
 
 def test_db_rows_skip_days_with_a_missing_price():
     assert [r["date"].day for r in db_rows(7, bars(open=[10.0, NAN, 12, 13], adj=[5.0, 5.5, 12, NAN]), keep_from=date(2026, 12, 1))] == [14, 16]
+    assert [r["date"].day for r in db_rows(7, bars(open=[10.0, 0, 12, 13], close=[10.0, 0, 12, 13], adj=[5.0, 0, 12, 13]), keep_from=date(2026, 12, 1))] == [14, 16, 17]
 
 
 def test_db_rows_use_plain_python_types():
@@ -54,6 +55,17 @@ def test_raw_needs_only_close_and_adjusted_close():
 def test_split_on_a_day_without_a_price_is_kept():
     r = raw_series("A", bars(close=[10.0, 11, NAN, 13]))
     assert r.days.tolist() == [D[0], D[1], D[3]] and r.splits == ((D[2], 2.0),)
+
+
+def test_reverse_split_is_kept():
+    assert raw_series("A", bars(split=[0.0, 0, 0.2, 0])).splits == ((D[2], 0.2),)
+
+
+def test_infinite_price_is_dropped():
+    """무한대가 하나라도 섞이면 600일 동안 날마다 그 시장 전체의 점검이 멈춘다"""
+    broken = bars(close=[10.0, float("inf"), 12, 13], adj=[5.0, 5.5, float("inf"), 13])
+    assert raw_series("A", broken).days.tolist() == [D[0], D[3]]
+    assert [r["date"].day for r in db_rows(7, broken, keep_from=date(2026, 12, 1))] == [14, 17]
 
 
 def test_raw_is_none_without_any_price():
