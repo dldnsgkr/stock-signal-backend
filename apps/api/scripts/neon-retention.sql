@@ -48,10 +48,11 @@ DELETE FROM news_articles WHERE published_at < now() - interval '30 days';
 
 DELETE FROM notification_log WHERE created_at < now() - interval '30 days';
 
+COMMIT;
+
+-- 종목 점검 표는 묶음 밖에서 지운다 — 여기서 오류가 나도(표가 없는 DB 등) 위의 정리까지 되돌려지지 않게
 DELETE FROM stock_checks WHERE session_date < current_date - 60;
 DELETE FROM kr_financials WHERE period_end < current_date - 1100;
-
-COMMIT;
 
 -- ⚠️ 일반 VACUUM 은 지운 공간을 '재사용 가능' 으로만 표시하고 파일은 줄이지 않는다 —
 -- 그래서 pg_database_size 가 계속 불어 2026-10-15 에 517MB 로 무료 한도(512MB)를 넘었다.
@@ -61,6 +62,7 @@ VACUUM FULL ANALYZE recommendations;
 VACUUM FULL ANALYZE price_daily;
 VACUUM FULL ANALYZE recommendation_results;
 VACUUM FULL ANALYZE sell_signals;
-VACUUM (ANALYZE) investor_flow_daily, news_articles, stock_checks, stock_facts, kr_financials;
+VACUUM (ANALYZE) investor_flow_daily, news_articles;
+VACUUM (ANALYZE) stock_checks, stock_facts, kr_financials;
 
 SELECT pg_size_pretty(pg_database_size(current_database())) AS db_size;
