@@ -14,6 +14,20 @@ from app.engine.checkup import EPOCH, Listed, Raw
 Bars = Mapping[str, np.ndarray]
 
 
+def fill_last_close(bars: Bars, price: float | None, traded_on: date | None) -> Bars:
+    """야후가 마지막 봉의 종가만 비워 보내는 날이 있다. 미국 2026-12-15 와 12-22 는 장이 끝난 지 12시간 뒤에도
+    7,700여 종목 중 300종목만 종가가 있어 그날 파이프라인이 통째로 멈췄다. 같은 응답의 마지막 체결가(price)가
+    그날 것이고 그날 고가와 저가 사이면 종가로 쓴다. 다음 실행이 야후가 고친 값으로 덮어쓴다"""
+    if not len(bars["days"]) or np.isfinite(bars["close"][-1]) or price is None or traded_on is None:
+        return bars
+    in_range = bars["low"][-1] * 0.999 <= price <= bars["high"][-1] * 1.001      # 빈 값(NaN)과 견주면 늘 거짓
+    if bars["days"][-1] != (traded_on - EPOCH).days or not bars["volume"][-1] > 0 or not in_range:
+        return bars
+    close, adj = bars["close"].copy(), bars["adj"].copy()
+    close[-1] = adj[-1] = price
+    return {**bars, "close": close, "adj": adj}
+
+
 def db_rows(stock_id: int, bars: Bars, keep_from: date) -> list[dict]:
     """price_daily 행. 시가·고가·저가에 종가와 같은 조정 비율을 곱한다(yfinance auto_adjust=True 와 같은 값)"""
     prices = np.array([bars[k] for k in ("open", "high", "low", "close", "adj")], float)

@@ -5,7 +5,7 @@ import yfinance as yf
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from app.models.db_models import Stock, Market
-from app.collectors.price_math import db_rows, raw_series
+from app.collectors.price_math import db_rows, fill_last_close, raw_series
 from app.collectors.session_math import first_unclosed_date
 from app.engine import run_cache
 from app.engine.checkup import HISTORY_DAYS
@@ -69,6 +69,7 @@ async def collect_prices(
     collected = 0
     skipped = 0
     errors = 0
+    filled = 0        # 비어 온 마지막 종가를 채운 종목
     raws, kinds = [], {}
 
     for stock in stocks:
@@ -84,11 +85,14 @@ async def collect_prices(
             if unclosed_from is not None:
                 df = df[df.index.date < unclosed_from]
 
-            bars = _bars(df)
+            received, meta = _bars(df), ticker.history_metadata
+            traded_at = meta.get("regularMarketTime")
+            bars = fill_last_close(received, meta.get("regularMarketPrice"), traded_at.date() if hasattr(traded_at, "date") else None)
+            filled += bars is not received
             raw = raw_series(stock.symbol, bars)
             if raw is not None:
                 raws.append(raw)
-                kinds[stock.symbol] = ticker.history_metadata.get("instrumentType")
+                kinds[stock.symbol] = meta.get("instrumentType")
 
             # 장중이거나 미완성 봉이면 yfinance 가 OHLC 를 NaN 으로 준다.
             # 그대로 저장하면 수익률 계산이 오염되므로 db_rows 가 버린다.
@@ -128,5 +132,5 @@ async def collect_prices(
     except Exception as e:  # 점검용 파일 때문에 가격 수집이 멈추면 안 된다
         logger.error(f"점검용 가격 저장 실패 [offset={offset}]: {e}")
 
-    logger.info(f"Price batch [offset={offset} limit={limit}]: {collected} rows, {skipped} skipped, {errors} errors")
-    return {"collected": collected, "skipped": skipped, "errors": errors, "total_in_batch": len(stocks)}
+    logger.info(f"Price batch [offset={offset} limit={limit}]: {collected} rows, {skipped} skipped, {errors} errors, {filled} filled")
+    return {"collected": collected, "skipped": skipped, "errors": errors, "filled": filled, "total_in_batch": len(stocks)}

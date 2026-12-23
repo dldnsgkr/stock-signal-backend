@@ -4,7 +4,7 @@ from datetime import date
 import numpy as np
 import pytest
 
-from app.collectors.price_math import db_rows, parse_listing, raw_series
+from app.collectors.price_math import db_rows, fill_last_close, parse_listing, raw_series
 from app.engine.checkup import EPOCH, Listed
 
 D = [(date(2026, 12, d) - EPOCH).days for d in (14, 15, 16, 17)]
@@ -16,6 +16,41 @@ def bars(**change):
              low=np.array([9.0, 10, 11, 12]), close=np.array([10.0, 11, 12, 13]), adj=np.array([5.0, 5.5, 12, 13]),
              volume=np.array([100.0, 200, 300, 400]), split=np.array([0.0, 0, 2, 0]))
     return {**b, **{k: np.array(v) for k, v in change.items()}}
+
+
+# ── 종가만 비어 온 마지막 봉 ────────────────────────────────
+def filled(price=13.5, traded_on=date(2026, 12, 17), **change):
+    empty = {"close": [10.0, 11, 12, NAN], "adj": [5.0, 5.5, 12, NAN]}
+    return fill_last_close(bars(**{**empty, **change}), price, traded_on)
+
+
+def test_empty_last_close_takes_the_last_trade_of_that_day():
+    b = filled()
+    assert b["close"].tolist() == [10, 11, 12, 13.5] and b["adj"].tolist() == [5, 5.5, 12, 13.5]
+    assert db_rows(7, b, keep_from=date(2026, 12, 1))[-1]["close"] == 13.5 and raw_series("A", b).days.tolist() == D
+
+
+@pytest.mark.parametrize("price", [14.0, 14.0001, 12.0, 11.9999])     # 고가·저가와 같은 값이 반올림 때문에 살짝 벗어나 보일 수 있다
+def test_close_at_the_high_or_low_is_accepted(price):
+    assert filled(price=price)["close"][-1] == price
+
+
+@pytest.mark.parametrize("change", [
+    {"traded_on": date(2026, 12, 16)},          # 그날 체결된 값이 아니다(거래 정지)
+    {"traded_on": date(2026, 12, 18)},          # 이미 다음 날 장이 열렸다
+    {"traded_on": None}, {"price": None}, {"price": NAN},
+    {"price": 14.2}, {"price": 11.8},           # 그날 고가·저가 밖
+    {"high": [11.0, 12, 13, NAN]}, {"volume": [100.0, 200, 300, 0]}, {"volume": [100.0, 200, 300, NAN]},
+])
+def test_doubtful_last_price_is_not_used(change):
+    assert np.isnan(filled(**change)["close"][-1]) and np.isnan(filled(**change)["adj"][-1])
+
+
+def test_close_that_arrived_is_left_alone():
+    assert fill_last_close(bars(), 13.9, date(2026, 12, 17))["close"].tolist() == [10, 11, 12, 13]
+    assert np.isnan(fill_last_close(bars(close=[10.0, NAN, 12, 13]), 11.0, date(2026, 12, 15))["close"][1])
+    nothing = {k: v[:0] for k, v in bars().items()}
+    assert len(fill_last_close(nothing, 13.9, date(2026, 12, 17))["days"]) == 0
 
 
 # ── DB 에 넣을 행: 전과 같은 값(모두 조정한 값)이어야 한다 ─────────────
