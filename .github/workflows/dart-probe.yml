@@ -10,15 +10,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: curl
-        run: |
-          B=https://opendart.fss.or.kr; M=$B/disclosureinfo/fnltt/dwld/main.do
-          curl -sS -m 60 -c jar -A 'Mozilla/5.0' -o list.html -w '목록 HTTP %{http_code} · %{size_download}바이트 · %{time_total}초\n' "$M" || echo "목록 실패 종료코드 $?"
-          grep -oE '20[0-9]{2}_[1-4]Q_(BS|PL)_[0-9]+\.zip' list.html | sort -u > names.txt || true
-          echo "파일 이름 $(wc -l < names.txt)개 · 마지막 $(tail -1 names.txt)"
-          F=$(tail -1 names.txt); [ -n "$F" ] || exit 0
-          curl -sS -m 180 -b jar -A 'Mozilla/5.0' -e "$M" -o f.zip -w '파일 HTTP %{http_code} · %{size_download}바이트 · %{time_total}초\n' "$B/cmm/downloadFnlttZip.do?fl_nm=$F" || echo "파일 실패 종료코드 $?"
-          unzip -tq f.zip || head -c 300 f.zip
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -33,7 +24,8 @@ jobs:
               t = time.time()
               try:
                   with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": agent} if agent else {}) as c:
-                      r = c.get(page)
+                      c.get(page)  # 파일을 받으려면 이 화면이 주는 쿠키가 있어야 한다
+                      r = c.get(base + "/disclosureinfo/fnltt/dwld/list.do")
                       names = sorted(set(re.findall(r"20\d\d_[1-4]Q_(?:BS|PL)_\d+\.zip", r.text)))
                       print("이름표", agent or "기본값", "| 목록", r.status_code, "| 파일 이름", len(names), "개")
                       if not names:
