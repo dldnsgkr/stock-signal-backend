@@ -49,7 +49,8 @@ CREATE INDEX "stock_checks_market_session_date_idx" ON "stock_checks"("market", 
 -- from_high 1년 최고가 대비, ret_year 최근 한 달을 뺀 1년 수익률(미국), volume_ratio 최근 5일 거래량 ÷ 그 전 60일 평균(미국),
 -- share_growth 1년 전 대비 주식 수 배수(한국, 분할 몫 제외), listed_on 첫 거래일(상장 1년 미만일 때만).
 -- debt_ratio 는 한국이 부채총계 ÷ 자본총계, 미국이 이자 내는 빚 ÷ 자기자본이라 서로 견주지 않는다.
--- fin_period_end 는 한국이 마지막 보고서의 분기 끝, 미국이 야후에서 받은 달의 1일이다.
+-- income_period_end 는 순이익의, fin_period_end 는 자본·부채의 기준일. 은행·보험·증권은 분기 순이익을 알 수 없어
+-- 순이익만 지난 연간 값이다. 미국은 둘 다 야후에서 받은 달의 1일이다.
 -- fin_currency 는 미국 종목의 재무 통화(야후). USD 가 아니면 net_income_ttm 과 pbr 을 달러로 읽으면 안 된다.
 CREATE TABLE "stock_facts" (
     "stock_id"       INTEGER      NOT NULL,
@@ -73,6 +74,7 @@ CREATE TABLE "stock_facts" (
     "debt_ratio"     DECIMAL(12,4),
     "pbr"            DECIMAL(12,4),
     "per"            DECIMAL(12,4),
+    "income_period_end" DATE,
     "fin_period_end" DATE,
     "fin_currency"   VARCHAR(3),
     "updated_at"     TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,

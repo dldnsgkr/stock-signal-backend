@@ -11,7 +11,7 @@
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import NamedTuple, Sequence
+from typing import Collection, NamedTuple, Sequence
 
 import numpy as np
 
@@ -33,7 +33,7 @@ HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만�
 # 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
 LOST_VOLUME = {"KR": 0.5, "US": 0.25}      # 시장 거래대금이 직전 20거래일 중앙값의 이 비율 미만
 MAX_REPEATED = 0.20                        # 종가가 전날과 똑같은 대상 종목 비율
-MAX_MISSING = 0.05                         # 직전 거래일에 있던 시세가 기준일에 없는 비율
+MAX_MISSING = 0.05                         # 마지막으로 정상이던 날 있던 시세가 오늘 없는 비율
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
@@ -57,6 +57,13 @@ class Listed(NamedTuple):
     """거래소 목록 한 줄"""
     shares: float
     base: float | None     # 오늘의 기준가(보통 어제 종가, 권리락이면 낮춘 값). 장 전 목록에는 없다
+
+
+class Before(NamedTuple):
+    """지난 점검에서 가져와 오늘과 견줄 것"""
+    priced: Collection[str] = ()       # 마지막으로 정상이던 날 시세가 있던 종목
+    usual_count: float | None = None   # 최근 정상이던 날들의 대상 종목 수
+    doubted: Collection[str] = ()      # 가격 확인 중이던 종목
 
 
 @dataclass
@@ -193,7 +200,7 @@ def build_panel(market: str, raws: Sequence[Raw]) -> Panel:
 
 # ── 한국 재무: 그날 알 수 있던 것만 ─────────────────────────
 def _known_on(fins: list[Fin], day: int) -> dict[str, float]:
-    """항목마다 가장 최근 분기의 값. fins 는 종료일 순서"""
+    """항목마다 가장 최근 분기의 값과 그 분기의 끝(순이익, 재무상태표 따로). fins 는 종료일 순서"""
     out: dict[str, float] = {}
     for f in fins:
         end = (f.period_end - EPOCH).days
@@ -202,7 +209,7 @@ def _known_on(fins: list[Fin], day: int) -> dict[str, float]:
         for name in ("net_income_ttm", "equity", "total_equity", "assets"):
             if getattr(f, name) is not None:
                 out[name] = getattr(f, name)
-                out["period_end"] = end
+                out["income_period_end" if name == "net_income_ttm" else "fin_period_end"] = end
     return out
 
 
@@ -233,10 +240,21 @@ def _share_growth(fins: list[Fin], splits, day: int, day_before: int) -> float |
 
 
 # ── 점검 ────────────────────────────────────────────────────
+def _turnover20(p: Panel) -> np.ndarray:
+    t = len(p.days) - 1
+    return np.where(t - p.first >= MIN_SESSIONS - 1, p.turnover[t - 19:t + 1].mean(0), np.nan)
+
+
+def _liquid(p: Panel, common: np.ndarray) -> np.ndarray:
+    """오늘 거래가 있고 충분히 거래되는 보통주 — 대상 조건에서 주식 수만 뺀 것"""
+    t = len(p.days) - 1
+    return common & p.present[t] & (p.volume[t] > 0) & (t - p.first >= MIN_SESSIONS) & (_turnover20(p) >= MIN_TURNOVER[p.market])
+
+
 def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
              listing: dict[str, Listed] | None, fins: dict[str, list[Fin]] | None,
-             usual_count: float | None = None) -> Result:
-    """마지막 거래일의 점검 결과. common·shares 는 panel.symbols 순서. usual_count 는 최근 정상이던 날의 대상 종목 수"""
+             before: Before = Before()) -> Result:
+    """마지막 거래일의 점검 결과. common·shares 는 panel.symbols 순서. listing 은 listing_is_current 를 통과한 것만 넣는다"""
     p, kr = panel, panel.market == "KR"
     T, N = p.adj.shape
     t = T - 1
@@ -245,9 +263,9 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     age = t - p.first
     blank = np.full(N, np.nan)
     trading = p.present[t] & (p.volume[t] > 0)
-    turnover20 = np.where(age >= MIN_SESSIONS - 1, p.turnover[t - 19:t + 1].mean(0), np.nan)
+    turnover20 = _turnover20(p)
     has_shares = (shares > 0) if kr else np.ones(N, bool)   # 미국은 주식 수를 점검에 쓰지 않는다
-    eligible = common & trading & (age >= MIN_SESSIONS) & (turnover20 >= MIN_TURNOVER[p.market]) & has_shares
+    eligible = _liquid(p, common) & has_shares
     status = np.select(
         [~common, ~p.present[t] | ~has_shares, ~trading, age < MIN_SESSIONS, ~eligible],
         ["NOT_COMMON", "NO_DATA", "HALTED", "TOO_NEW", "LOW_TURNOVER"], "OK").tolist()
@@ -264,7 +282,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < NEW_SESSIONS}
     known = dict.fromkeys(hit, everyone)
 
-    net_income, equity, total_equity, assets, period_end, growth, trend, volume_ratio = (blank.copy() for _ in range(8))
+    net_income, equity, total_equity, assets, income_end, period_end, growth, trend, volume_ratio = (blank.copy() for _ in range(9))
     two_years = np.zeros(N, bool)
     if kr:
         year_ago = max(int(np.searchsorted(p.days, p.days[t] - 365, "right")) - 1, 0)
@@ -273,8 +291,8 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
             if not rows:
                 continue
             now, then = _known_on(rows, int(p.days[t])), _known_on(rows, int(p.days[year_ago]))
-            net_income[j], equity[j], total_equity[j], assets[j], period_end[j] = (
-                now.get(k, np.nan) for k in ("net_income_ttm", "equity", "total_equity", "assets", "period_end"))
+            net_income[j], equity[j], total_equity[j], assets[j], income_end[j], period_end[j] = (
+                now.get(k, np.nan) for k in ("net_income_ttm", "equity", "total_equity", "assets", "income_period_end", "fin_period_end"))
             two_years[j] = now.get("net_income_ttm", 0) < 0 and then.get("net_income_ttm", 0) < 0
             if p.first[j] <= year_ago:
                 g = _share_growth(rows, p.splits[j], int(p.days[t]), int(p.days[year_ago]))
@@ -291,7 +309,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": volume_ratio >= 3}
         known |= {"DOWNTREND": ~np.isnan(trend), "VOLUME": age >= 65}
 
-    hold, notes = _inspect(p, common, eligible, listing, status, usual_count)
+    hold, notes = _inspect(p, common, eligible, listing, status, before)
     codes = REASONS[p.market]
     out = [s == "OK" for s in status]
     return Result(
@@ -304,12 +322,27 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
                "ret20": ret20, "from_high": from_high, "vol20": volatility, "ret_year": trend, "volume_ratio": volume_ratio,
                "share_growth": growth, "listed_on": np.where(age < NEW_SESSIONS, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
                "equity": equity, "total_equity": total_equity, "net_income_ttm": net_income,
-               "assets": assets, "fin_period_end": period_end},
+               "assets": assets, "income_period_end": income_end, "fin_period_end": period_end},
         hold=hold, notes=notes)
 
 
+def _base_gap(p: Panel, listing: dict[str, Listed]) -> np.ndarray:
+    """우리 어제 종가가 거래소 기준가와 얼마나 다른가(0.03 = 3%). 견줄 값이 없으면 NaN.
+    목록의 '현재가' 는 쓰지 않는다 — 파이프라인이 도는 시각에는 장중 값이거나 시간외 가격이 섞여 있다(2026-12 실측).
+    기준가는 언제 만들어진 목록이든 같다"""
+    rows = [listing.get(s) for s in p.symbols]
+    return np.abs(p.close[-2] / np.array([r.base if r and r.base else np.nan for r in rows]) - 1)
+
+
+def listing_is_current(p: Panel, common: np.ndarray, listing: dict[str, Listed]) -> bool:
+    """오늘 목록인가 — 거래되는 종목의 70% 이상에서 기준가가 우리 어제 종가와 같은가.
+    장 전 목록, 며칠 묵은 목록, 코스피나 코스닥 한쪽만 온 목록이 여기서 걸러진다"""
+    same = _base_gap(p, listing)[_liquid(p, common)] < LISTING_SAME
+    return same.size > 0 and same.mean() >= LISTING_FRESH
+
+
 def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
-             listing: dict[str, Listed] | None, status: list[str], usual_count: float | None) -> tuple[list[str], list[str]]:
+             listing: dict[str, Listed] | None, status: list[str], before: Before) -> tuple[list[str], list[str]]:
     """그날 자료를 믿을 수 있는가 (spec 7.3). 한 종목만 어긋나면 status 를 PRICE_CHECK 로 바꾼다"""
     hold, notes = [], []
     t, count = len(p.days) - 1, max(int(eligible.sum()), 1)
@@ -318,8 +351,9 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
     repeated = float((p.close[t, eligible] == p.close[t - 1, eligible]).mean()) if eligible.any() else 0.0
     if repeated > MAX_REPEATED:
         hold.append(f"종가가 전날과 똑같은 종목 {repeated:.0%}")
-    before = p.present[t - 1]
-    missing = float((before & ~p.present[t]).sum() / max(before.sum(), 1))
+    # 요청이 실패한 종목은 받은 자료에 아예 없다 — 우리 안에서 세지 않고 지난번에 있던 종목과 견준다
+    here = {s for s, ok in zip(p.symbols, p.present[t]) if ok}
+    missing = sum(s not in here for s in before.priced) / max(len(before.priced), 1)
     if missing > MAX_MISSING:
         hold.append(f"오늘 시세를 못 받은 종목 {missing:.0%}")
     # 일부 종목의 거래량만 0 으로 온 날. 그대로 내보내면 멀쩡한 종목이 '거래 정지' 로 보인다
@@ -330,23 +364,19 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
         hold.append(f"오늘 거래량이 비어 있는 종목 {silent:.0%}")
     if not eligible.any():
         hold.append("대상 종목이 하나도 없음")
-    elif usual_count and eligible.sum() < MIN_OF_USUAL * usual_count:
-        hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {usual_count:,.0f}개)")
+    elif before.usual_count and eligible.sum() < MIN_OF_USUAL * before.usual_count:
+        hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {before.usual_count:,.0f}개)")
     if p.market != "KR":
         return hold, notes
-    # 목록의 '현재가' 는 쓰지 않는다 — 파이프라인이 도는 시각에는 장중 값이거나 시간외 가격이 섞여 있다(2026-12 실측).
-    # 기준가는 언제 만들어진 목록이든 같다. 어긋나면 어제 종가가 틀렸거나 권리락·분할이 반영되지 않은 것이라 오늘 등락률을 믿을 수 없다
-    rows = [(listing or {}).get(s) for s in p.symbols]
-    base = np.array([r.base if r and r.base else np.nan for r in rows])
-    with np.errstate(all="ignore"):
-        gap = np.abs(p.close[t - 1] / base - 1)
-    if (eligible & (np.nan_to_num(gap, nan=1.0) < LISTING_SAME)).sum() / count < LISTING_FRESH:
+    if listing is None:
         notes.append("거래소 목록이 없거나 다른 날의 것이라 비교하지 않음")
-        return hold, notes
-    differs = eligible & (np.nan_to_num(gap) > LISTING_GAP)
-    if differs.sum() / count > MAX_DISAGREE:
-        hold.append(f"어제 종가가 거래소와 다른 종목 {differs.sum() / count:.0%}")
-    for j in np.where(differs)[0]:
+    # 기준가와 어긋나면 어제 종가가 틀렸거나 권리락·분할이 반영되지 않은 것이다. 등급이 없는 종목도 가격은 보여 주므로 모두 견준다
+    gap = _base_gap(p, listing or {})
+    wrong = ((gap > LISTING_GAP) & eligible).sum() / count
+    if wrong > MAX_DISAGREE:
+        hold.append(f"어제 종가가 거래소와 다른 종목 {wrong:.0%}")
+    doubted = np.isin(p.symbols, list(before.doubted))      # 견줄 값이 없으면 지난번 판단을 그대로 둔다
+    for j in np.where(np.where(np.isnan(gap), doubted, gap > LISTING_GAP))[0]:
         status[j] = "PRICE_CHECK"
     return hold, notes
 

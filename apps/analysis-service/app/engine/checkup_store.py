@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.collectors.dart_math import Fin
 from app.engine import run_cache
-from app.engine.checkup import EPOCH, RULE_VERSION, Panel, Result, build_panel, evaluate, is_common, outcome
+from app.engine.checkup import EPOCH, RULE_VERSION, Before, Panel, Result, build_panel, evaluate, is_common, listing_is_current, outcome
 
 NEW_WINDOW = 20           # 직전 이만큼의 거래일에 없던 이유만 '새로 생김'
 SCORE_SESSIONS = 60       # 산 날부터 세는 거래일
@@ -36,9 +36,10 @@ FACT_COLUMNS = {
     "turnover20": "numeric", "ret20": "numeric", "from_high": "numeric", "vol20": "numeric", "ret_year": "numeric",
     "volume_ratio": "numeric", "share_growth": "numeric", "listed_on": "date", "shares": "numeric", "shares_date": "date",
     "market_cap": "numeric", "equity": "numeric", "net_income_ttm": "numeric", "debt_ratio": "numeric",
-    "pbr": "numeric", "per": "numeric", "fin_period_end": "date",
+    "pbr": "numeric", "per": "numeric", "income_period_end": "date", "fin_period_end": "date",
 }
 TODAY_ONLY = ("change_pct", "turnover20", "ret20", "from_high", "vol20", "ret_year", "volume_ratio")   # 오늘 시세가 있어야 뜻이 있는 값
+FROM_PRICE = ("close", *TODAY_ONLY, "share_growth", "market_cap")                                       # 가격이나 분할 기록에서 나온 값
 # 칸에 들어가는 가장 큰 값. 넘치는 값 하나가 그날 전체를 멈추지 않게 비워 둔다
 LIMITS = dict.fromkeys(("change_pct", "ret20", "from_high", "vol20", "ret_year", "volume_ratio", "share_growth", "debt_ratio", "pbr", "per"), 1e8) \
     | {"close": 1e14, "min_ret_60": 1e5, "ret_60": 1e5}
@@ -48,23 +49,27 @@ async def run(db: AsyncSession, market: str) -> dict:
     """이번 실행에서 받은 시세로 마지막 거래일을 점검하고 저장한다. notes 는 운영 알림으로 갈 말만 담는다"""
     raws, kinds = run_cache.load_prices(market)
     panel = build_panel(market, raws)
-    listing = run_cache.load_listing(market)
     session = _date(panel.days[-1])
 
     stocks = {r.symbol: r for r in await _rows(db, """
-        SELECT s.id, s.symbol, s.name, f.shares, f.shares_date FROM stocks s
+        SELECT s.id, s.symbol, s.name, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
         JOIN markets m ON m.id = s.market_id LEFT JOIN stock_facts f ON f.stock_id = s.id
         WHERE m.code = :market AND s.is_active""", market=market)}
     panel_stocks = [stocks.get(symbol) for symbol in panel.symbols]
     common = np.array([s is not None and is_common(market, s.symbol, s.name, kinds.get(s.symbol)) for s in panel_stocks])
-    shares = np.array([_shares_today(panel, j, s, listing) for j, s in enumerate(panel_stocks)])
+    received = run_cache.load_listing(market) or {}
+    listing = received if listing_is_current(panel, common, received) else None     # 오늘 것이 아니면 못 받은 것으로 친다
+    shares = np.array([_shares_today(panel, j, s, listing, received) for j, s in enumerate(panel_stocks)])
     fins, alerts = await _kr_financials(db) if market == "KR" else (None, [])
-    if market == "KR" and not listing:
+    if market == "KR" and listing is None:
         alerts += _listing_age(stocks.values(), session)
 
-    result = evaluate(panel, common, shares, listing, fins, await _usual_count(db, market, session))
-    hold = list(result.hold)
     last_ok = await _last_ok(db, market)
+    result = evaluate(panel, common, shares, listing, fins, Before(
+        priced=[s.symbol for s in stocks.values() if s.session_date == last_ok] if last_ok else await _priced_on(db, market, _date(panel.days[-2])),
+        usual_count=await _usual_count(db, market, session),
+        doubted=[s.symbol for s in stocks.values() if s.status == "PRICE_CHECK"]))
+    hold = list(result.hold)
     if last_ok and session < last_ok:
         hold.append(f"이미 점검한 {last_ok} 보다 앞선 시세만 있음")
 
@@ -101,14 +106,15 @@ async def not_ok_streak(db: AsyncSession, market: str) -> int:
 
 
 # ── 재료 ────────────────────────────────────────────────────
-def _shares_today(panel: Panel, j: int, stock, listing) -> float:
-    """오늘의 주식 수. 거래소 목록에 없으면 마지막으로 받은 값에 그 뒤의 분할을 곱한다"""
+def _shares_today(panel: Panel, j: int, stock, listing, received) -> float:
+    """오늘의 주식 수. 오늘 자 거래소 목록에 없으면 마지막으로 받은 값에 그 뒤의 분할을 곱한다"""
     row = (listing or {}).get(panel.symbols[j])
     if row and row.shares > 0:
         return row.shares
-    if stock is None or not stock.shares:
-        return math.nan
-    return float(stock.shares) * math.prod(x for d, x in panel.splits[j] if _date(d) > stock.shares_date)
+    if stock is not None and stock.shares:
+        return float(stock.shares) * math.prod(x for d, x in panel.splits[j] if _date(d) > stock.shares_date)
+    row = received.get(panel.symbols[j])            # 저장해 둔 값이 없는 종목은 묵은 목록이라도 쓴다
+    return row.shares if row and row.shares > 0 else math.nan
 
 
 async def _kr_financials(db: AsyncSession) -> tuple[dict[str, list[Fin]], list[str]]:
@@ -125,10 +131,19 @@ async def _kr_financials(db: AsyncSession) -> tuple[dict[str, list[Fin]], list[s
 
 
 def _listing_age(stocks, session: date) -> list[str]:
-    """목록은 열흘에 하루쯤 빠진다(정상) — 오래 이어질 때만 알린다"""
+    """오늘 자 목록은 이레에 하루쯤 빠진다(정상) — 오래 이어질 때만 알린다"""
     last = max((s.shares_date for s in stocks if s.shares_date), default=None)
-    days = (session - last).days if last else 0
-    return [f"거래소 목록을 {days}일째 못 받음"] if days > STALE_DAYS else []
+    if last is None:
+        return ["오늘 자 거래소 목록을 받은 적이 없음"]
+    days = (session - last).days
+    return [f"오늘 자 거래소 목록을 {days}일째 못 받음"] if days > STALE_DAYS else []
+
+
+async def _priced_on(db: AsyncSession, market: str, day: date) -> list[str]:
+    """그날 시세가 있는 종목. 견줄 지난 점검이 없는 첫날에만 쓴다"""
+    return [r.symbol for r in await _rows(db, """
+        SELECT s.symbol FROM price_daily p JOIN stocks s ON s.id = p.stock_id JOIN markets m ON m.id = s.market_id
+        WHERE m.code = :market AND s.is_active AND p.date = :day""", market=market, day=day)]
 
 
 async def _usual_count(db: AsyncSession, market: str, session: date) -> float | None:
@@ -193,24 +208,25 @@ async def _save_facts(db, market: str, session: date, panel: Panel, result: Resu
         SELECT DISTINCT ON (f.stock_id) f.stock_id, f.period_end, f.net_income, f.debt_ratio, f.pbr, f.per FROM financial_metrics f
         JOIN stocks s ON s.id = f.stock_id JOIN markets m ON m.id = s.market_id
         WHERE m.code = :market ORDER BY f.stock_id, f.period_end DESC""", market=market)}
-    facts, status_only = [], {s.id: "NO_DATA" for s in stocks.values()}
+    facts, not_received = [], {s.id for s in stocks.values()}
     for j, stock in enumerate(panel_stocks):
         if stock is None:
             continue
-        if result.status[j] == "PRICE_CHECK":       # 의심스러운 가격은 쓰지 않는다. 지난 사실이 그 날짜와 함께 남는다
-            status_only[stock.id] = "PRICE_CHECK"
-            continue
-        del status_only[stock.id]
+        not_received.remove(stock.id)
         f = {k: _number(v[j]) for k, v in result.facts.items()}
-        if not panel.present[-1, j]:                # 오늘 시세가 없다 — 마지막으로 거래된 날의 종가만 남긴다
+        doubted = result.status[j] == "PRICE_CHECK"
+        if doubted:                                 # 지난번에 저장한 가격도 같은 잘못일 수 있어 남겨 두지 않는다
+            f |= dict.fromkeys(FROM_PRICE)
+        elif not panel.present[-1, j]:              # 오늘 시세가 없다 — 마지막으로 거래된 날의 종가만 남긴다
             f |= dict.fromkeys(TODAY_ONLY)
         listed = (listing or {}).get(stock.symbol)
+        own_shares = listed.shares if listed and listed.shares > 0 else None
         facts.append({
             "stock_id": stock.id, "status": result.status[j],
-            "session_date": _date(panel.days[np.where(panel.present[:, j])[0][-1]]),
-            **{k: f[k] for k in ("close", *TODAY_ONLY, "share_growth", "market_cap")},
+            "session_date": None if doubted else _date(panel.days[np.where(panel.present[:, j])[0][-1]]),
+            **{k: f[k] for k in FROM_PRICE},
             "listed_on": None if f["listed_on"] is None else _date(f["listed_on"]),
-            "shares": listed.shares if listed and listed.shares > 0 else None, "shares_date": session,
+            "shares": own_shares, "shares_date": session if own_shares else None,
             **(_kr_ratios(f) if market == "KR" else _us_ratios(us.get(stock.id))),
         })
     kept = ("stock_id", "shares", "shares_date")
@@ -218,9 +234,10 @@ async def _save_facts(db, market: str, session: date, panel: Panel, result: Resu
     await db.execute(text(f"""{_insert("stock_facts", FACT_COLUMNS)} ON CONFLICT (stock_id) DO UPDATE SET {updates}, updated_at = now(),
         shares = coalesce(excluded.shares, stock_facts.shares),
         shares_date = CASE WHEN excluded.shares IS NULL THEN stock_facts.shares_date ELSE excluded.shares_date END"""), {"rows": _json(facts)})
+    # 이번에 한 줄도 못 받은 종목은 까닭만 바꾸고 지난 사실을 그 날짜와 함께 둔다
     await db.execute(text(f"""{_insert("stock_facts", {"stock_id": "int", "status": "text"})}
         ON CONFLICT (stock_id) DO UPDATE SET status = excluded.status, updated_at = now()"""),
-        {"rows": _json([{"stock_id": i, "status": s} for i, s in status_only.items()])})
+        {"rows": _json([{"stock_id": i, "status": "NO_DATA"} for i in sorted(not_received)])})
 
 
 def _kr_ratios(f: dict) -> dict:
@@ -228,15 +245,15 @@ def _kr_ratios(f: dict) -> dict:
     debt = None if f["assets"] is None or f["total_equity"] is None else f["assets"] - f["total_equity"]
     return {"equity": f["equity"], "net_income_ttm": f["net_income_ttm"], "debt_ratio": ratio(debt, f["total_equity"]),
             "pbr": ratio(f["market_cap"], f["equity"]), "per": ratio(f["market_cap"], f["net_income_ttm"]),
-            "fin_period_end": None if f["fin_period_end"] is None else _date(f["fin_period_end"])}
+            **{k: None if f[k] is None else _date(f[k]) for k in ("income_period_end", "fin_period_end")}}
 
 
 def _us_ratios(row) -> dict:
     if row is None:
-        return dict.fromkeys(("equity", "net_income_ttm", "debt_ratio", "pbr", "per", "fin_period_end"))
+        return dict.fromkeys(("equity", "net_income_ttm", "debt_ratio", "pbr", "per", "income_period_end", "fin_period_end"))
     amount = lambda v: None if v is None else float(v)
     return {"equity": None, "net_income_ttm": amount(row.net_income), "debt_ratio": amount(row.debt_ratio),
-            "pbr": amount(row.pbr), "per": amount(row.per), "fin_period_end": row.period_end}
+            "pbr": amount(row.pbr), "per": amount(row.per), "income_period_end": row.period_end, "fin_period_end": row.period_end}
 
 
 # ── 출시 뒤 채점 ────────────────────────────────────────────

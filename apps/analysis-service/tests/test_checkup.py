@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from app.collectors.dart_math import Fin
-from app.engine.checkup import Listed, Raw, build_panel, evaluate, is_common, outcome, rank_pct
+from app.engine.checkup import Before, Listed, Raw, build_panel, evaluate, is_common, listing_is_current, outcome, rank_pct
 
 START = date(2025, 6, 2)
 EPOCH = date(1970, 1, 1)
@@ -43,11 +43,11 @@ def crowd(n=12, suffix="0.KS", **kw):
     return [raw(f"1{i:04d}{suffix}", wobble=0.010 + i * 0.0005, **kw) for i in range(n)]
 
 
-def run(market, raws, listing=None, fins=None, shares=1e6, common=None, usual=None):
+def run(market, raws, listing=None, fins=None, shares=1e6, common=None, before=Before()):
     panel = build_panel(market, raws)
     n = len(panel.symbols)
     return panel, evaluate(panel, np.ones(n, bool) if common is None else common,
-                           np.full(n, float(shares)), listing, fins, usual)
+                           np.full(n, float(shares)), listing, fins, before)
 
 
 def check(market, stock, **kw):
@@ -97,6 +97,13 @@ def test_kr_jump_after_halt_is_kept():
     assert r.facts["ret20"][j] == pytest.approx(-0.41)
 
 
+def test_kr_reverse_split_during_a_halt_is_repaired():
+    """정지 중에 10주를 1주로 합쳤는데 앞 가격이 안 고쳐졌다. 재개한 날의 진짜 움직임(-15%)만 남아야 한다"""
+    v = np.full(N, 1e8); v[-40:-10] = 0
+    r, j = check("KR", raw("000010.KS", closes=flat_then(np.full(10, 850.0)), volume=v, splits=[(int(DAYS[-35]), 0.1)]))
+    assert r.facts["ret20"][j] == pytest.approx(-0.15)
+
+
 def test_dividend_day_changes_adj_not_change_pct():
     s = raw("000010.KS", closes=flat_then([95.0]))     # 5원 배당락. 조정 종가는 앞이 95 로 내려가 있다
     s = s._replace(adj=np.full(N, 95.0))
@@ -143,6 +150,26 @@ def test_listed_twenty_sessions_is_eligible():
 def test_spike_boundary(last, hit):
     r, j = check("KR", raw("000010.KS", closes=flat_then([115.0, last])))
     assert ("SPIKE" in r.reasons[j]) is hit
+
+
+@pytest.mark.parametrize("last,hit", [(79.9, True), (80.1, False)])
+def test_plunge_boundary(last, hit):
+    r, j = check("US", raw("FALL", closes=flat_then([90.0, last])))
+    assert ("PLUNGE" in r.reasons[j]) is hit
+
+
+def flagged(r, code):
+    return [j for j, reasons in enumerate(r.reasons) if code in reasons]
+
+
+def test_ranked_items_take_exactly_a_fifth():
+    """순위로 정하는 항목은 열 종목이면 꼭 두 종목, 스무 종목이면 꼭 네 종목이다"""
+    _, r = run("KR", crowd(10), fins={s.symbol[:6]: [fin(-90, equity=1000.0 / (i + 1), code=s.symbol[:6])] for i, s in enumerate(crowd(10))})
+    assert flagged(r, "VOLATILE") == [8, 9] == [j for j in range(10) if r.vol_grade[j] == 5]
+    assert flagged(r, "PRICEY") == [8, 9]
+    steps = [raw(f"S{i:02d}", closes=np.where(np.arange(N) < N - 100, 100.0, 100.0 + 3 * i)) for i in range(20)]
+    _, r = run("US", steps)
+    assert flagged(r, "DOWNTREND") == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize("last,hit", [(50.0, True), (50.1, False)])
@@ -249,6 +276,13 @@ def test_pricey_is_top_fifth():
     assert "PRICEY" in r.reasons[j]
 
 
+def test_income_and_balance_sheet_keep_their_own_dates():
+    """은행·보험은 분기 순이익이 안 읽혀 지난 연간 값이 남는다. 자본의 날짜를 붙이면 작년 이익이 최근 것으로 보인다"""
+    r, j = kr([fin(-365, 10), fin(-90, None)])
+    assert r.facts["net_income_ttm"][j] == 10
+    assert (r.facts["income_period_end"][j], r.facts["fin_period_end"][j]) == (TODAY - 365, TODAY - 90)
+
+
 def test_old_financials_are_ignored():
     r, j = kr([fin(-551, -1), fin(-900, -1)])
     assert "LOSS" in r.unknown[j]
@@ -327,11 +361,13 @@ def test_hold_when_prices_repeat(same, held):
     assert bool(r.hold) is held
 
 
+@pytest.mark.parametrize("arrived", ["어제까지만", "하나도 안 옴"])
 @pytest.mark.parametrize("missing,held", [(6, True), (5, False)])
-def test_hold_when_rows_missing(missing, held):
+def test_hold_when_prices_did_not_arrive(missing, held, arrived):
+    """수집이 끊긴 날. 요청이 실패한 종목은 받은 자료에 아예 없으므로 지난번에 있던 종목과 견준다"""
     raws = [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4, skip=(N - 1,) if i < missing else ()) for i in range(100)]
-    _, r = run("KR", raws)
-    assert bool(r.hold) is held
+    _, r = run("KR", raws if arrived == "어제까지만" else raws[missing:], before=Before(priced=[s.symbol for s in raws]))
+    assert any("못 받은" in h for h in r.hold) is held
 
 
 @pytest.mark.parametrize("silent,held", [(3, True), (2, False)])
@@ -348,7 +384,7 @@ def test_hold_when_many_stocks_lost_volume(silent, held):
 @pytest.mark.parametrize("usual,held", [(143, True), (142, False), (None, False)])
 def test_hold_when_far_fewer_stocks_than_usual(usual, held):
     """종목 목록이나 가격 묶음이 통째로 빠졌거나 거래량이 몇십 분의 일로 온 날"""
-    _, r = run("KR", [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4) for i in range(100)], usual=usual)
+    _, r = run("KR", [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4) for i in range(100)], before=Before(usual_count=usual))
     assert bool(r.hold) is held
 
 
@@ -376,13 +412,43 @@ def test_hold_when_listing_disagrees():
     assert not run("KR", raws, listing=listing_for(raws, wrong=2))[1].hold
 
 
-def test_listing_that_cannot_be_compared_is_skipped():
-    """다른 날의 목록이 온 날(기준가가 대부분 다르다), 장 전 목록, 목록이 없는 날 — 보류하지 않고 기록만 남긴다"""
+def test_wrong_price_is_caught_on_stocks_without_a_grade_too():
+    """정지됐거나 거래가 적은 종목도 가격은 보여 준다. 야후가 병합을 잘못 넣은 종목은 4,200원이 2,108만 원으로 온다"""
+    quiet = np.full(N, 1e6); quiet[-5:] = 0
+    others = [raw(f"0{i:04d}0.KS", volume=quiet if i % 2 else 10, price=5000.0) for i in range(10)]
+    raws = [*crowd(100), *others]
+    listing = listing_for(raws) | {s.symbol: Listed(1e6, 1.0) for s in others}
+    panel, r = run("KR", raws, listing=listing)
+    assert {s for s, st in zip(panel.symbols, r.status) if st == "PRICE_CHECK"} == {s.symbol for s in others}
+    assert not r.hold                                   # 보류는 등급을 매길 종목으로만 정한다
+
+
+def test_doubted_price_stays_doubted_until_it_can_be_compared():
     raws = crowd(100)
-    for listing in (listing_for(raws, wrong=20, off=31), {s.symbol: Listed(1e6, None) for s in raws}, None):
-        _, r = run("KR", raws, listing=listing)
-        assert not r.hold and "PRICE_CHECK" not in r.status and r.notes
-    assert run("KR", raws, listing=listing_for(raws, off=30))[1].notes == []
+    full = listing_for(raws)
+    without = {symbol: row for symbol, row in full.items() if symbol != raws[7].symbol}
+    for listing, status in ((None, "PRICE_CHECK"), (without, "PRICE_CHECK"), (full, "OK")):
+        panel, r = run("KR", raws, listing=listing, before=Before(doubted=[raws[7].symbol]))
+        assert [r.status[panel.symbols.index(raws[i].symbol)] for i in (7, 8)] == [status, "OK"]
+
+
+def test_day_without_a_listing_is_only_noted():
+    raws = crowd(100)
+    r = run("KR", raws)[1]
+    assert not r.hold and "PRICE_CHECK" not in r.status and r.notes
+    assert run("KR", raws, listing=listing_for(raws))[1].notes == []
+
+
+def test_only_todays_listing_is_used():
+    """다른 날의 목록(기준가가 대부분 다르다), 장 전 목록(기준가가 없다), 한쪽 시장만 온 목록은 오늘 것으로 치지 않는다"""
+    raws = crowd(100)
+    panel, common = build_panel("KR", raws), np.ones(100, bool)
+    current = lambda listing: listing_is_current(panel, common, listing)
+    assert current(listing_for(raws)) and current(listing_for(raws, off=30))
+    assert not current(listing_for(raws, wrong=20, off=31))
+    assert not current({s.symbol: Listed(1e6, None) for s in raws})
+    assert not current(dict(list(listing_for(raws).items())[:69]))
+    assert not listing_is_current(panel, ~common, listing_for(raws))
 
 
 def test_ex_rights_day_yahoo_missed_is_price_check():

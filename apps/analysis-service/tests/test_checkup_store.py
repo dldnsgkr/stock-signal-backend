@@ -176,8 +176,9 @@ def test_new_reasons_looks_back_twenty_sessions(ago, new, tmp_path, monkeypatch)
         await add_stocks(db, "US", raws)
         await add_record(db, "FELL", TODAY - ago, ["HALF"])
         await add_record(db, "FELL", TODAY - 5, [])
-        await run(db, "US", raws)
-        assert await one(db, "SELECT reasons, new_reasons, reason_count FROM stock_checks WHERE stock_id = 1 AND session_date = :d", d=as_date(TODAY)) == (["HALF"], new, 1)
+        for _ in range(2):                                          # 같은 날을 다시 돌려도 '새로 생김' 이 사라지지 않는다
+            await run(db, "US", raws)
+            assert await one(db, "SELECT reasons, new_reasons, reason_count FROM stock_checks WHERE stock_id = 1 AND session_date = :d", d=as_date(TODAY)) == (["HALF"], new, 1)
     in_db(check)(tmp_path, monkeypatch)
 
 
@@ -232,6 +233,23 @@ async def test_hold_when_far_fewer_than_recent_days(db):
     for _ in range(2):                                                  # 견줄 날이 네 번뿐이다. 다시 돌려도 자기 자신은 세지 않는다
         assert (await run(db, "US", raws, TODAY - 5))["status"] == "OK"
     assert (await run(db, "US", raws))["status"] == "HELD"              # 100 100 100 100 12 → 보통 100
+
+
+@in_db
+async def test_hold_when_a_batch_never_arrived(db):
+    """100종목 묶음의 요청이 통째로 실패한 날. 이튿날 같은 묶음이 또 빠져도 정상으로 나가면 안 된다"""
+    raws = crowd("KR", 40)
+    await add_stocks(db, "KR", raws)
+    # 상장폐지된 셋(101~103, 옛 가격만 있음)과 시세가 온 적 없는 다섯(104~108)은 기다리지 않는다
+    await db.execute(text("INSERT INTO stocks (id, market_id, symbol, name, is_active, updated_at) SELECT 100 + i, 2, 'X' || i, 'X', i > 3, now() FROM generate_series(1, 8) i"))
+    await db.execute(text("INSERT INTO price_daily (stock_id, date, open, high, low, close, volume) SELECT id, :d, 1, 1, 1, 1, 1 FROM stocks WHERE id <= 103"), {"d": as_date(TODAY - 5)})
+    first = await run(db, "KR", raws[3:], TODAY - 4)                    # 첫 실행 — 지난 점검이 없어 price_daily 와 견준다
+    assert first["status"] == "HELD" and "못 받은" in first["hold"][0]
+    assert (await run(db, "KR", raws[2:], TODAY - 4))["status"] == "OK"  # 2/40 = 5% 까지는 내보낸다
+    for t in (TODAY - 3, TODAY - 2):
+        assert (await run(db, "KR", raws[5:], t))["status"] == "HELD"
+    await db.execute(text("UPDATE stocks SET is_active = false WHERE id <= 5"))     # 상장폐지된 종목은 기다리지 않는다
+    assert (await run(db, "KR", raws[5:], TODAY - 1))["status"] == "OK"
 
 
 @in_db
@@ -315,8 +333,8 @@ async def test_us_financials_come_from_the_latest_row(db):
         await db.execute(text("""INSERT INTO financial_metrics (stock_id, period_type, period_end, net_income, per, pbr, debt_ratio)
                                  VALUES (1, 'annual', :d, -5000, :per, 3, 0.4)"""), {"d": date(2026, month, 1), "per": per})
     await run(db, "US", raws)
-    got = await one(db, "SELECT fin_period_end, net_income_ttm, per, pbr, debt_ratio FROM stock_facts WHERE stock_id = 1")
-    assert (got[0], *map(float, got[1:])) == (date(2026, 2, 1), -5000, 20, 3, 0.4)
+    got = await one(db, "SELECT income_period_end, fin_period_end, net_income_ttm, per, pbr, debt_ratio FROM stock_facts WHERE stock_id = 1")
+    assert (*got[:2], *map(float, got[2:])) == (date(2026, 2, 1), date(2026, 2, 1), -5000, 20, 3, 0.4)
 
 
 @in_db
@@ -329,6 +347,47 @@ async def test_kr_shares_fall_back_to_last_saved(db):
     assert "거래소 목록" in (await one(db, "SELECT note FROM check_runs WHERE session_date = :d", d=as_date(TODAY)))[0]   # 기록만 남긴다
     cap, close, shares, day = await one(db, "SELECT market_cap, close, shares, shares_date FROM stock_facts WHERE stock_id = 1")
     assert (float(cap), float(shares), day) == (float(close) * 2e6, 2e6, as_date(TODAY - 1))
+
+
+async def run_with(db, raws, listing, last=TODAY):
+    """거래소 목록을 직접 정해 준다"""
+    run_cache.reset("KR")
+    run_cache.save_prices("KR", 0, cut(raws, last), {})
+    run_cache.save_listing("KR", listing)
+    return await checkup_store.run(db, "KR")
+
+
+@in_db
+async def test_listing_from_another_day_does_not_replace_saved_shares(db):
+    """묵은 목록의 주식 수를 오늘 값으로 적으면, 그 사이 5주를 1주로 합친 종목의 시가총액이 다섯 배가 된다"""
+    raws = [stock("000010.KS", wobble=0, splits=[(int(DAYS[TODAY]), 0.2)]), *crowd("KR")]
+    await add_stocks(db, "KR", raws)
+    await run(db, "KR", raws, TODAY - 1)
+    got = await run_with(db, raws, {r.symbol: Listed(1e6, float(r.close[TODAY - 1]) * 1.1) for r in raws})
+    assert got["status"] == "OK" and "거래소 목록" in (await one(db, "SELECT note FROM check_runs WHERE session_date = :d", d=as_date(TODAY)))[0]
+    cap, shares, day = await one(db, "SELECT market_cap, shares, shares_date FROM stock_facts WHERE stock_id = 1")
+    assert (float(cap), float(shares), day) == (100 * 2e5, 1e6, as_date(TODAY - 1))
+
+
+@in_db
+async def test_first_listing_is_used_even_if_it_cannot_be_compared(db):
+    """저장해 둔 주식 수가 없는 첫날에는 장 전 목록이라도 쓴다. 오늘 값이라고 적지는 않는다"""
+    raws = crowd("KR")
+    await add_stocks(db, "KR", raws)
+    got = await run_with(db, raws, {r.symbol: Listed(1e6, None) for r in raws})
+    assert (got["status"], got["eligible"]) == ("OK", 12) and "오늘 자 거래소 목록을 받은 적이 없음" in got["notes"]
+    assert await one(db, "SELECT market_cap IS NULL, shares, shares_date FROM stock_facts WHERE stock_id = 1") == (False, None, None)
+
+
+@in_db
+async def test_income_keeps_its_own_quarter(db):
+    raws = crowd("KR")
+    await add_stocks(db, "KR", raws)
+    add = text("INSERT INTO kr_financials (code, period_end, quarter, available_from, net_income_ttm, equity) VALUES ('100000', :end, :q, :known, :income, 4e7)")
+    await db.execute(add, {"end": date(2025, 12, 31), "q": 4, "known": date(2026, 4, 10), "income": 2e6})
+    await db.execute(add, {"end": date(2026, 9, 30), "q": 3, "known": date(2026, 11, 29), "income": None})      # 은행처럼 분기 순이익이 없는 회사
+    await run(db, "KR", raws)
+    assert await one(db, "SELECT net_income_ttm, income_period_end, fin_period_end FROM stock_facts WHERE stock_id = 1") == (2_000_000, date(2025, 12, 31), date(2026, 9, 30))
 
 
 @in_db
@@ -364,38 +423,41 @@ async def test_listing_missing_for_weeks_is_told(db):
     await add_stocks(db, "KR", raws)
     await run(db, "KR", raws, TODAY - 15)
     last = as_date(TODAY - 15)
-    for t in (TODAY - 5, TODAY - 4):
-        told = [n for n in (await run(db, "KR", raws, t, listing=False))["notes"] if "거래소 목록" in n]
-        days = (as_date(t) - last).days
-        assert told == ([f"거래소 목록을 {days}일째 못 받음"] if days > 14 else [])
+    old = {r.symbol: Listed(1e6, 1.0) for r in raws}                   # 묵은 목록이 되풀이해서 오는 것도 못 받은 것이다
+    for got in (await run(db, "KR", raws, TODAY - 5, listing=False), await run(db, "KR", raws, TODAY - 4, listing=False), await run_with(db, raws, old, TODAY - 3)):
+        days = (date.fromisoformat(got["session"]) - last).days
+        assert [n for n in got["notes"] if "거래소 목록" in n] == ([f"오늘 자 거래소 목록을 {days}일째 못 받음"] if days > 14 else [])
     assert (as_date(TODAY - 5) - last).days <= 14 < (as_date(TODAY - 4) - last).days     # 두 날이 기준을 사이에 둔다
     assert not any("거래소 목록" in n for n in (await run(db, "KR", raws))["notes"])       # 다시 오면 그친다
 
 
 @in_db
-async def test_price_check_keeps_yesterdays_facts(db):
+async def test_price_check_hides_the_price_but_not_the_financials(db):
+    """목록이 없는 날 틀린 가격이 먼저 저장됐을 수도 있다 — '마지막 값' 이라며 남겨 두지 않는다"""
     raws = crowd("KR", 100)
     await add_stocks(db, "KR", raws)
-    await run(db, "KR", raws, TODAY - 1)
-    run_cache.reset("KR")
-    run_cache.save_prices("KR", 0, cut(raws, TODAY), {})
-    run_cache.save_listing("KR", {r.symbol: Listed(1e6, float(r.close[TODAY - 1]) * (0.9 if i == 0 else 1)) for i, r in enumerate(raws)})   # 하나는 기준가가 10% 다르다
-    got = await checkup_store.run(db, "KR")
-    assert (got["status"], got["eligible"]) == ("OK", 99)
-    status, session, close = await one(db, "SELECT status, session_date, close FROM stock_facts WHERE stock_id = 1")
-    assert (status, session) == ("PRICE_CHECK", as_date(TODAY - 1)) and float(close) == pytest.approx(raws[0].close[TODAY - 1])
-    assert await one(db, "SELECT count(*) FROM stock_checks WHERE stock_id = 1") == (1,)
+    await db.execute(text("""INSERT INTO kr_financials (code, period_end, quarter, available_from, net_income_ttm, equity, total_equity, assets)
+                             VALUES ('100000', '2026-09-30', 3, '2026-11-29', 1e7, 4e7, 5e7, 7e7)"""))
+    await run(db, "KR", raws, TODAY - 2)
+    got = await run_with(db, raws, {r.symbol: Listed(1e6, float(r.close[TODAY - 2]) * (0.9 if i == 0 else 1)) for i, r in enumerate(raws)}, TODAY - 1)   # 하나는 기준가가 10% 다르다
+    for eligible in (got["eligible"], (await run(db, "KR", raws, listing=False))["eligible"]):          # 이튿날 목록이 없으면 그대로 의심한다
+        assert eligible == 99
+        assert await one(db, """SELECT status, num_nonnulls(session_date, close, change_pct, turnover20, ret20, from_high, vol20, share_growth, market_cap, pbr, per),
+                                shares, net_income_ttm, debt_ratio, fin_period_end FROM stock_facts WHERE stock_id = 1""") == ("PRICE_CHECK", 0, 1_000_000, 10_000_000, Decimal("0.4"), date(2026, 9, 30))
+        assert await one(db, "SELECT count(*) FROM stock_checks WHERE stock_id = 1") == (1,)
+    assert (await run(db, "KR", raws))["eligible"] == 100                                               # 다시 견줘 맞으면 풀린다
+    assert await one(db, "SELECT status, session_date FROM stock_facts WHERE stock_id = 1") == ("OK", as_date(TODAY))
 
 
 @in_db
 async def test_stock_without_todays_price(db):
-    raws = [stock("GONE"), stock("MISSED"), *crowd("US")]
+    raws = [stock("GONE"), stock("MISSED"), *crowd("US", 50)]
     await add_stocks(db, "US", raws)
     await run(db, "US", raws, TODAY - 9)
     gone, today = cut(raws[:1], TODAY - 7), raws[2:]                # GONE 은 이틀 더 거래되고 끝, MISSED 는 오늘 한 줄도 못 받음
     run_cache.reset("US")
     run_cache.save_prices("US", 0, gone + cut(today, TODAY), {r.symbol: "EQUITY" for r in raws})
-    assert (await checkup_store.run(db, "US"))["eligible"] == 12
+    assert (await checkup_store.run(db, "US"))["eligible"] == 50
     get = "SELECT status, session_date, close IS NULL, num_nulls(change_pct, turnover20, ret20, from_high, vol20, ret_year, volume_ratio) FROM stock_facts WHERE stock_id = :i"
     assert await one(db, get, i=1) == ("NO_DATA", as_date(TODAY - 7), False, 7)
     assert await one(db, get, i=2) == ("NO_DATA", as_date(TODAY - 9), False, 0)   # 지난 사실을 그 날짜와 함께 남긴다
