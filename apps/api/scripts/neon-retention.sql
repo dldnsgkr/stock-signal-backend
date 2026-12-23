@@ -6,6 +6,7 @@
 --   score_detail_json·reasons_json 은 BUY 14일 + (시장별) 최신 런만 원문 유지
 --   (14일 지난 BUY 는 서브스코어 3개만 — 2026-10-18 추가)
 --   피처 스냅샷 전 이력은 아카이브(덤프)에 보존 — DB 에는 처음부터 '{}' 로 적재됨
+--   종목 점검 60일(월말 결과는 check_outcomes 에 계속 남는다) / 한국 재무(DART) 3년
 
 BEGIN;
 
@@ -47,6 +48,9 @@ DELETE FROM news_articles WHERE published_at < now() - interval '30 days';
 
 DELETE FROM notification_log WHERE created_at < now() - interval '30 days';
 
+DELETE FROM stock_checks WHERE session_date < current_date - 60;
+DELETE FROM kr_financials WHERE period_end < current_date - 1100;
+
 COMMIT;
 
 -- ⚠️ 일반 VACUUM 은 지운 공간을 '재사용 가능' 으로만 표시하고 파일은 줄이지 않는다 —
@@ -57,6 +61,6 @@ VACUUM FULL ANALYZE recommendations;
 VACUUM FULL ANALYZE price_daily;
 VACUUM FULL ANALYZE recommendation_results;
 VACUUM FULL ANALYZE sell_signals;
-VACUUM (ANALYZE) investor_flow_daily, news_articles;
+VACUUM (ANALYZE) investor_flow_daily, news_articles, stock_checks, stock_facts, kr_financials;
 
 SELECT pg_size_pretty(pg_database_size(current_database())) AS db_size;

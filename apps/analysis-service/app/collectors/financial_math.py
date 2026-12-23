@@ -55,6 +55,13 @@ def safe_amount(value) -> float | None:
         return None
 
 
+def implied_shares(info: dict) -> float | None:
+    """상장 주식 수 = 시가총액 ÷ 주가. sharesOutstanding 은 두 종류 주식을 낸 회사에서 한 종류만 센다"""
+    price = safe_amount(info.get("currentPrice")) or safe_amount(info.get("regularMarketPrice"))
+    market_cap = safe_amount(info.get("marketCap"))
+    return market_cap / price if market_cap and price and price > 0 else None
+
+
 def derive_ratio(market_cap, denominator, cap: float) -> float | None:
     """
     시총 ÷ 분모 로 PER/PBR 을 만든다 (PER 분모=순이익, PBR 분모=자기자본).

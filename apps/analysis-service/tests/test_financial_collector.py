@@ -17,6 +17,7 @@ from app.collectors.financial_math import (
     PER_MAX,
     derive_ratio as _derive_ratio,
     extract_equity as _extract_equity,
+    implied_shares,
     safe_amount as _safe_amount,
     safe_float as _safe_float,
 )
@@ -121,3 +122,15 @@ def test_extract_equity_handles_missing_and_empty():
     assert _extract_equity(FakeBalanceSheet({}, [])) is None
     assert _extract_equity(FakeBalanceSheet({"Total Assets": {"2025-12-31": 1.0}},
                                             ["2025-12-31"])) is None
+
+
+# ── 상장 주식 수 ─────────────────────────────────────────────
+def test_implied_shares_counts_every_class():
+    """두 종류 주식을 낸 회사는 sharesOutstanding 이 한 종류뿐이라 시가총액 ÷ 주가로 구한다"""
+    assert implied_shares({"marketCap": 4000, "currentPrice": 20, "sharesOutstanding": 90}) == 200
+    assert implied_shares({"marketCap": 4000, "regularMarketPrice": 40}) == 100
+
+
+def test_implied_shares_unknown():
+    for info in ({}, {"marketCap": 4000}, {"currentPrice": 20}, {"marketCap": 4000, "currentPrice": 0}, {"marketCap": float("nan"), "currentPrice": 20}):
+        assert implied_shares(info) is None

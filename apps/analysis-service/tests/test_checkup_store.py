@@ -1,0 +1,390 @@
+"""점검 결과를 DB 에 저장하는 부분. 로컬 Postgres 가 있어야 돈다:
+
+  CHECKUP_IT_DATABASE_URL=postgresql://$(whoami)@127.0.0.1:5432/checkup_it pytest tests/test_checkup_store.py
+
+시험마다 트랜잭션 하나를 열어 실제 마이그레이션 파일로 표를 만들고, 끝나면 통째로 되돌린다.
+"""
+import asyncio
+import math
+import os
+from datetime import date, timedelta
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import numpy as np
+import pytest
+
+URL = os.getenv("CHECKUP_IT_DATABASE_URL", "")
+if not URL:
+    pytest.skip("CHECKUP_IT_DATABASE_URL 이 없음", allow_module_level=True)
+if urlsplit(URL).hostname not in ("127.0.0.1", "localhost"):
+    raise RuntimeError("시험은 로컬 DB 에서만 돌린다")
+
+from fastapi import HTTPException
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from sqlalchemy.pool import NullPool
+
+from app.collectors.financial_collector import _upsert_shares
+from app.engine import checkup_store, run_cache
+from app.engine.checkup import EPOCH, Listed, Raw
+from app.routers.checkup import CheckupRequest, run_checkup
+
+MIGRATION = Path(__file__).resolve().parents[3] / "apps/api/prisma/migrations/20261223_add_checkup_tables/migration.sql"
+NEW_TABLES = "check_outcomes, stock_checks, stock_facts, check_runs, kr_financials"
+
+
+def weekdays(start, n):
+    out = [start + timedelta(days=i) for i in range(2 * n)]
+    return np.array([(d - EPOCH).days for d in out if d.weekday() < 5][:n])
+
+
+DAYS = weekdays(date(2025, 12, 1), 380)
+YEAR_END = int(np.searchsorted(DAYS, (date(2026, 12, 31) - EPOCH).days))   # 1년 기록(252거래일)이 쌓인 뒤의 월말
+TODAY = YEAR_END + 5
+
+
+def as_date(i):
+    return EPOCH + timedelta(days=int(DAYS[i]))
+
+
+# ── 시험마다 DB 를 빌렸다가 되돌린다 ────────────────────────
+def in_db(fn):
+    def test(tmp_path, monkeypatch):
+        monkeypatch.setenv("CHECKUP_CACHE_DIR", str(tmp_path))
+        asyncio.run(_borrow(fn))
+    test.__name__, test.__doc__ = fn.__name__, fn.__doc__
+    return test
+
+
+async def _borrow(fn):
+    engine = create_async_engine(URL.replace("postgresql://", "postgresql+asyncpg://"), poolclass=NullPool)
+    async with engine.connect() as conn:
+        outer = await conn.begin()
+        try:
+            sql = "\n".join(line for line in MIGRATION.read_text().splitlines() if not line.startswith("--"))
+            for part in [f"DROP TABLE IF EXISTS {NEW_TABLES} CASCADE", "TRUNCATE stocks, markets CASCADE", *sql.split(";")]:
+                if part.strip():
+                    await conn.exec_driver_sql(part)
+            await conn.exec_driver_sql("INSERT INTO markets (id, code, name) VALUES (1, 'US', '미국'), (2, 'KR', '한국')")
+            async with AsyncSession(bind=conn, expire_on_commit=False, join_transaction_mode="create_savepoint") as db:
+                await fn(db)
+        finally:
+            await outer.rollback()
+    await engine.dispose()
+
+
+# ── 손으로 만든 시세 ────────────────────────────────────────
+def stock(symbol, wobble=0.01, closes=None, volume=1e8, splits=()):
+    c = np.full(len(DAYS), 100.0) if closes is None else np.array(closes, float)
+    c = c * np.where(np.arange(len(DAYS)) % 2, 1 + wobble, 1.0)
+    return Raw(symbol, DAYS, c, c.copy(), np.full(len(DAYS), float(volume)), tuple(splits))
+
+
+def crowd(market, n=12):
+    return [stock(f"1{i:04d}0.KS" if market == "KR" else f"C{i}", 0.010 + i * 0.0005) for i in range(n)]
+
+
+def half_priced(symbol):
+    """2.5배로 올랐다가 제자리 가까이 내려온 종목 — 고점 대비 반토막이지만 1년 하락 흐름은 아니다"""
+    i = np.arange(len(DAYS))
+    return stock(symbol, closes=np.select([i < TODAY - 150, i < TODAY - 60], [100.0, 250.0], 110.0))
+
+
+async def add_stocks(db, market, raws):
+    for i, r in enumerate(raws):
+        await db.execute(text("INSERT INTO stocks (id, market_id, symbol, name, updated_at) VALUES (:i, :m, :s, :s, now())"),
+                         {"i": i + 1, "m": 1 if market == "US" else 2, "s": r.symbol})
+
+
+def cut(raws, last):
+    """last 번째 거래일까지만 받은 것처럼"""
+    return [r._replace(days=r.days[:last + 1], close=r.close[:last + 1], adj=r.adj[:last + 1], volume=r.volume[:last + 1]) for r in raws]
+
+
+async def run(db, market, raws, last=TODAY, listing=True, shares=1e6):
+    raws = cut(raws, last)
+    run_cache.reset(market)
+    run_cache.save_prices(market, 0, raws, {r.symbol: "EQUITY" for r in raws})
+    if market == "KR" and listing:
+        run_cache.save_listing(market, {r.symbol: Listed(shares, float(r.close[-1]), float(r.close[-1] / r.close[-2] - 1)) for r in raws})
+    return await checkup_store.run(db, market)
+
+
+async def rows(db, sql, **params):
+    return [tuple(r) for r in (await db.execute(text(sql), params)).all()]
+
+
+async def one(db, sql, **params):
+    (row,) = await rows(db, sql, **params)
+    return row
+
+
+async def add_record(db, symbol, i, reasons):
+    """i 번째 거래일에 점검한 기록을 넣는다"""
+    await db.execute(text("""
+        WITH r AS (INSERT INTO check_runs (market, session_date, rule_version, status) VALUES ('US', :d, 'check_v1', 'OK') RETURNING id)
+        INSERT INTO stock_checks (stock_id, session_date, market, run_id, vol_grade, reasons, reason_count, turnover20)
+        SELECT s.id, :d, 'US', r.id, 1, :reasons, :n, 1e7 FROM stocks s, r WHERE s.symbol = :symbol"""),
+        {"d": as_date(i), "symbol": symbol, "reasons": reasons, "n": len(reasons)})
+
+
+# ── 같은 날을 다시 돌려도 ───────────────────────────────────
+@in_db
+async def test_run_twice_keeps_one_set(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    first = await run(db, "US", raws)
+    assert first == {"status": "OK", "session": as_date(TODAY).isoformat(), "eligible": 12, "hold": [], "notes": [], "not_ok_streak": 0}
+    await db.execute(text("UPDATE check_runs SET notified_at = '2027-01-08'"))
+    before = await rows(db, "SELECT id, notified_at FROM check_runs"), await rows(db, "SELECT stock_id, run_id, vol_grade FROM stock_checks ORDER BY 1")
+    assert await run(db, "US", raws) == first
+    assert before == (await rows(db, "SELECT id, notified_at FROM check_runs"), await rows(db, "SELECT stock_id, run_id, vol_grade FROM stock_checks ORDER BY 1"))
+    assert len(before[1]) == 12
+
+
+@in_db
+async def test_rerun_with_fewer_eligible_removes_old_rows(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws)
+    raws[0] = stock(raws[0].symbol, volume=10)                      # 하루 거래대금이 1,000달러뿐
+    assert (await run(db, "US", raws))["eligible"] == 11
+    assert await one(db, "SELECT count(*) FROM stock_checks") == (11,)
+    assert await one(db, "SELECT status FROM stock_facts WHERE stock_id = 1") == ("LOW_TURNOVER",)
+
+
+@in_db
+async def test_ok_day_is_not_downgraded_by_a_later_hold(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws)
+    for r in raws:
+        r.volume[TODAY] = 0
+    assert (await run(db, "US", raws))["status"] == "HELD"
+    assert await one(db, "SELECT status, eligible_count, note FROM check_runs") == ("OK", 12, None)
+    assert await one(db, "SELECT count(*) FROM stock_checks") == (12,)
+
+
+# ── 새로 생긴 이유 ──────────────────────────────────────────
+@pytest.mark.parametrize("ago,new", [(21, ["HALF"]), (20, [])])
+def test_new_reasons_looks_back_twenty_sessions(ago, new, tmp_path, monkeypatch):
+    async def check(db):
+        raws = [half_priced("FELL"), *crowd("US")]
+        await add_stocks(db, "US", raws)
+        await add_record(db, "FELL", TODAY - ago, ["HALF"])
+        await add_record(db, "FELL", TODAY - 5, [])
+        await run(db, "US", raws)
+        assert await one(db, "SELECT reasons, new_reasons, reason_count FROM stock_checks WHERE stock_id = 1 AND session_date = :d", d=as_date(TODAY)) == (["HALF"], new, 1)
+    in_db(check)(tmp_path, monkeypatch)
+
+
+@in_db
+async def test_first_record_has_no_new_reasons(db):
+    raws = [half_priced("FELL"), *crowd("US")]
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws)
+    assert await one(db, "SELECT reasons, new_reasons FROM stock_checks WHERE stock_id = 1") == (["HALF"], [])
+
+
+# ── 보류와 실패 ─────────────────────────────────────────────
+@in_db
+async def test_held_day_leaves_facts_untouched(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, TODAY - 3)
+    facts = await rows(db, "SELECT * FROM stock_facts ORDER BY stock_id")
+    for r in raws:
+        r.volume[TODAY - 2:TODAY] = 0
+    held = await run(db, "US", raws, TODAY - 2)
+    assert (held["status"], held["not_ok_streak"]) == ("HELD", 1) and held["hold"]
+    assert (await run(db, "US", raws, TODAY - 1))["not_ok_streak"] == 2
+    assert await rows(db, "SELECT * FROM stock_facts ORDER BY stock_id") == facts
+    assert await rows(db, "SELECT session_date, status, note <> '' FROM check_runs ORDER BY 1") == [
+        (as_date(TODAY - 3), "OK", None), (as_date(TODAY - 2), "HELD", True), (as_date(TODAY - 1), "HELD", True)]
+    assert await one(db, "SELECT count(DISTINCT session_date) FROM stock_checks") == (1,)
+    assert (await run(db, "US", raws))["not_ok_streak"] == 0
+
+
+@in_db
+async def test_failed_run_is_recorded(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await db.execute(text("INSERT INTO price_daily (stock_id, date, open, high, low, close, volume) VALUES (1, :d, 1, 1, 1, 1, 1)"), {"d": as_date(TODAY)})
+    await db.commit()
+    run_cache.reset("US")
+    with pytest.raises(HTTPException) as e:                         # 받은 시세가 하나도 없다
+        await run_checkup(CheckupRequest(market="US"), db)
+    assert e.value.status_code == 500 and e.value.detail["not_ok_streak"] == 1
+    status, session, note = await one(db, "SELECT status, session_date, note FROM check_runs")
+    assert (status, session) == ("FAILED", as_date(TODAY)) and "시세" in note
+
+
+@in_db
+async def test_hold_when_far_fewer_than_recent_days(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    add = "INSERT INTO check_runs (market, session_date, rule_version, status, eligible_count) VALUES ('US', :d, 'check_v1', 'OK', 100)"
+    for i in range(4):
+        await db.execute(text(add), {"d": as_date(TODAY - 9 + i)})
+    for _ in range(2):                                                  # 견줄 날이 네 번뿐이다. 다시 돌려도 자기 자신은 세지 않는다
+        assert (await run(db, "US", raws, TODAY - 5))["status"] == "OK"
+    assert (await run(db, "US", raws))["status"] == "HELD"              # 100 100 100 100 12 → 보통 100
+
+
+@in_db
+async def test_older_prices_do_not_overwrite_a_newer_day(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws)
+    assert (await run(db, "US", raws, TODAY - 1))["status"] == "HELD"
+    assert await one(db, "SELECT DISTINCT session_date FROM stock_facts") == (as_date(TODAY),)
+
+
+# ── 월말 복사와 채점 ────────────────────────────────────────
+@in_db
+async def test_month_end_copied_once(db):
+    raws = [half_priced("FELL"), *crowd("US")]
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, YEAR_END)
+    assert await rows(db, "SELECT * FROM check_outcomes") == []
+    for last in (YEAR_END + 1, YEAR_END + 1, YEAR_END + 2):         # 새해 첫 거래일을 두 번 돌려도
+        await run(db, "US", raws, last)
+        assert await one(db, "SELECT count(*), min(session_date), max(session_date) FROM check_outcomes") == (13, as_date(YEAR_END), as_date(YEAR_END))
+    assert await one(db, "SELECT market, rule_version, reasons, reason_count, scored_at FROM check_outcomes WHERE stock_id = 1") == ("US", "check_v1", ["HALF"], 1, None)
+
+
+@in_db
+async def test_outcomes_scored_after_sixty_one_sessions(db):
+    path = np.full(len(DAYS), 100.0)
+    path[YEAR_END + 1:] = 200                                       # 산 날의 값
+    path[YEAR_END + 30], path[YEAR_END + 61] = 130, 250             # 도중 -35%, 60거래일 뒤 +25%
+    raws = [stock("PATH", wobble=0, closes=path), *crowd("US")]
+    raws[1].volume[YEAR_END + 1] = 0                                # 산 날 거래가 없던 종목
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, YEAR_END)
+    await run(db, "US", raws, YEAR_END + 1)
+    await run(db, "US", raws, YEAR_END + 60)
+    assert await one(db, "SELECT count(*) FROM check_outcomes WHERE scored_at IS NOT NULL AND session_date = :d", d=as_date(YEAR_END)) == (0,)
+    await run(db, "US", raws, YEAR_END + 61)
+    get = "SELECT entry_date, min_ret_60, ret_60, scored_at IS NOT NULL FROM check_outcomes WHERE stock_id = :i AND session_date = :d"
+    entry, low, end, scored = await one(db, get, i=1, d=as_date(YEAR_END))
+    assert (entry, float(low), float(end), scored) == (as_date(YEAR_END + 1), -0.35, 0.25, True)
+    assert await one(db, get, i=2, d=as_date(YEAR_END)) == (as_date(YEAR_END + 1), None, None, True)
+    raws[0].adj[YEAR_END + 30] = raws[0].close[YEAR_END + 30] = 150    # 나중에 시세가 고쳐져도 성적은 그대로
+    await run(db, "US", raws, YEAR_END + 62)
+    assert float((await one(db, get, i=1, d=as_date(YEAR_END)))[1]) == -0.35
+
+
+# ── 사실 ────────────────────────────────────────────────────
+@in_db
+async def test_us_market_cap_uses_saved_shares_and_later_splits(db):
+    raws = [stock("SPLIT", wobble=0, splits=[(int(DAYS[TODAY - 20]), 3.0), (int(DAYS[TODAY - 5]), 2.0)]), *crowd("US")]
+    await add_stocks(db, "US", raws)
+    await db.execute(text("INSERT INTO stock_facts (stock_id, shares, shares_date, fin_currency) VALUES (1, 1000, :d, 'USD')"), {"d": as_date(TODAY - 10)})
+    for _ in range(2):                                              # 다시 돌려도 두 번 곱하지 않는다
+        await run(db, "US", raws)
+        cap, shares, day, currency = await one(db, "SELECT market_cap, shares, shares_date, fin_currency FROM stock_facts WHERE stock_id = 1")
+        assert (float(cap), float(shares), day, currency) == (200_000, 1000, as_date(TODAY - 10), "USD")
+
+
+@in_db
+async def test_us_financials_come_from_the_latest_row(db):
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    for month, per in ((1, 30), (2, 20)):
+        await db.execute(text("""INSERT INTO financial_metrics (stock_id, period_type, period_end, net_income, per, pbr, debt_ratio)
+                                 VALUES (1, 'annual', :d, -5000, :per, 3, 0.4)"""), {"d": date(2026, month, 1), "per": per})
+    await run(db, "US", raws)
+    got = await one(db, "SELECT fin_period_end, net_income_ttm, per, pbr, debt_ratio FROM stock_facts WHERE stock_id = 1")
+    assert (got[0], *map(float, got[1:])) == (date(2026, 2, 1), -5000, 20, 3, 0.4)
+
+
+@in_db
+async def test_kr_shares_fall_back_to_last_saved(db):
+    raws = crowd("KR")
+    await add_stocks(db, "KR", raws)
+    assert (await run(db, "KR", raws, TODAY - 1, shares=2e6))["notes"] == ["한국 재무가 비어 있음"]
+    got = await run(db, "KR", raws, listing=False)
+    assert got["status"] == "OK" and got["eligible"] == 12 and "거래소 목록이 없음" in got["notes"]
+    cap, close, shares, day = await one(db, "SELECT market_cap, close, shares, shares_date FROM stock_facts WHERE stock_id = 1")
+    assert (float(cap), float(shares), day) == (float(close) * 2e6, 2e6, as_date(TODAY - 1))
+
+
+@in_db
+async def test_kr_financials_give_reasons_and_ratios(db):
+    raws = [stock("000010.KS", wobble=0), *crowd("KR")]
+    await add_stocks(db, "KR", raws)
+    add = text("""INSERT INTO kr_financials (code, period_end, quarter, available_from, net_income_ttm, equity, total_equity, assets, capital, updated_at)
+                  VALUES ('000010', :end, :q, :known, :income, 4e7, 5e7, 8e7, 100, :updated)""")
+    await db.execute(add, {"end": date(2026, 9, 30), "q": 3, "known": date(2026, 11, 29), "income": -2e6, "updated": as_date(TODAY)})
+    await db.execute(add, {"end": date(2026, 12, 31), "q": 4, "known": date(2027, 4, 10), "income": 9e9, "updated": as_date(TODAY)})
+    got = await run(db, "KR", raws)
+    assert (await one(db, "SELECT reasons, unknown FROM stock_checks WHERE stock_id = 1")) == (["LOSS", "PRICEY"], ["DILUTION"])   # 재무가 있는 종목이 하나뿐이라 순위도 꼭대기다
+    end, *values = await one(db, "SELECT fin_period_end, net_income_ttm, equity, pbr, per, debt_ratio FROM stock_facts WHERE stock_id = 1")
+    assert end == date(2026, 9, 30) and [v and float(v) for v in values] == [-2e6, 4e7, 2.5, None, 0.6]   # 시가총액 1억 ÷ 4천만, 적자라 PER 없음, 빚 3천만 ÷ 자본 5천만
+    assert got["notes"] == []
+    await db.execute(text("UPDATE kr_financials SET updated_at = :d"), {"d": date.today() - timedelta(days=15)})
+    assert (await run(db, "KR", raws))["notes"] == ["한국 재무가 15일째 그대로임"]
+
+
+@in_db
+async def test_one_absurd_value_does_not_stop_the_day(db):
+    raws = crowd("KR")
+    await add_stocks(db, "KR", raws)
+    await db.execute(text("""INSERT INTO kr_financials (code, period_end, quarter, available_from, net_income_ttm, equity, total_equity, assets)
+                             VALUES ('100000', '2026-09-30', 3, '2026-11-29', 0.01, 0.01, 0.01, 9e15)"""))
+    assert (await run(db, "KR", raws))["status"] == "OK"
+    assert await one(db, "SELECT pbr, per, debt_ratio, equity FROM stock_facts WHERE stock_id = 1") == (None, None, None, Decimal("0.01"))
+
+
+@in_db
+async def test_price_check_keeps_yesterdays_facts(db):
+    raws = crowd("KR", 100)
+    await add_stocks(db, "KR", raws)
+    await run(db, "KR", raws, TODAY - 1)
+    raws[0].close[TODAY] = raws[0].adj[TODAY] = 110                 # 거래소 목록과 10% 다르다
+    run_cache.reset("KR")
+    run_cache.save_prices("KR", 0, cut(raws, TODAY), {})
+    run_cache.save_listing("KR", {r.symbol: Listed(1e6, 100.0 if i == 0 else float(r.close[TODAY]), 0.0 if i == 0 else float(r.close[TODAY] / r.close[TODAY - 1] - 1)) for i, r in enumerate(raws)})
+    got = await checkup_store.run(db, "KR")
+    assert (got["status"], got["eligible"]) == ("OK", 99)
+    status, session, close = await one(db, "SELECT status, session_date, close FROM stock_facts WHERE stock_id = 1")
+    assert (status, session) == ("PRICE_CHECK", as_date(TODAY - 1)) and float(close) == pytest.approx(raws[0].close[TODAY - 1])
+    assert await one(db, "SELECT count(*) FROM stock_checks WHERE stock_id = 1") == (1,)
+
+
+@in_db
+async def test_stock_without_todays_price(db):
+    raws = [stock("GONE"), stock("MISSED"), *crowd("US")]
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, TODAY - 9)
+    gone, today = cut(raws[:1], TODAY - 7), raws[2:]                # GONE 은 이틀 더 거래되고 끝, MISSED 는 오늘 한 줄도 못 받음
+    run_cache.reset("US")
+    run_cache.save_prices("US", 0, gone + cut(today, TODAY), {r.symbol: "EQUITY" for r in raws})
+    assert (await checkup_store.run(db, "US"))["eligible"] == 12
+    get = "SELECT status, session_date, close IS NULL, change_pct IS NULL, turnover20 IS NULL FROM stock_facts WHERE stock_id = :i"
+    assert await one(db, get, i=1) == ("NO_DATA", as_date(TODAY - 7), False, True, True)
+    assert await one(db, get, i=2) == ("NO_DATA", as_date(TODAY - 9), False, False, False)   # 지난 사실을 그 날짜와 함께 남긴다
+
+
+@in_db
+async def test_never_priced_stock_is_listed_as_no_data(db):
+    raws = [stock("NEVER"), *crowd("US")]
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws[1:])
+    assert await one(db, "SELECT status, session_date, close FROM stock_facts WHERE stock_id = 1") == ("NO_DATA", None, None)
+
+
+@in_db
+async def test_us_shares_are_saved_with_the_report_currency(db):
+    await add_stocks(db, "US", crowd("US"))
+    get = "SELECT status, shares, shares_date, fin_currency FROM stock_facts WHERE stock_id = 1"
+    await _upsert_shares(db, 1, {"marketCap": 4000, "currentPrice": 20, "financialCurrency": "TWD"})
+    assert await one(db, get) == ("NO_DATA", 200, date.today(), "TWD")
+    await db.execute(text("UPDATE stock_facts SET status = 'OK', shares_date = '2026-01-01'"))
+    await _upsert_shares(db, 1, {"financialCurrency": "TWD"})       # 이번에는 시가총액이 없다 → 지난 값을 둔다
+    assert await one(db, get) == ("OK", 200, date(2026, 1, 1), "TWD")
+    await _upsert_shares(db, 1, {"marketCap": 9000, "currentPrice": 30, "financialCurrency": "USD"})
+    assert await one(db, get) == ("OK", 300, date.today(), "USD")
