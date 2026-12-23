@@ -108,6 +108,7 @@ jobs:
       ANALYSIS_SERVICE_URL: http://localhost:8000
       KRX_ID: ${{ secrets.KRX_ID }}
       KRX_PW: ${{ secrets.KRX_PW }}
+      SEC_CONTACT: ${{ secrets.SEC_CONTACT }}   # SEC 가 요구하는 연락처. 없으면 미국 종목 목록을 갱신하지 못한다(기존 목록으로 계속)
       VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
       VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
       VAPID_SUBJECT: ${{ secrets.VAPID_SUBJECT }}
