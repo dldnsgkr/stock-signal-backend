@@ -1,23 +1,43 @@
 import logging
 from datetime import datetime, timedelta
+import numpy as np
 import yfinance as yf
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from app.models.db_models import Stock, Market
+from app.collectors.price_math import db_rows, fill_last_close, raw_series
 from app.collectors.session_math import first_unclosed_date
+from app.engine import run_cache
+from app.engine.checkup import HISTORY_DAYS
 
 logger = logging.getLogger(__name__)
+
+# 점검 계산이 쓰는 기간. 휴장으로 기준일이 오늘보다 며칠 앞설 때도 모자라지 않게 조금 더 받는다
+FETCH_DAYS = HISTORY_DAYS + 10
+# price_daily 에 넣는 기간 — neon-retention.sql 의 가격 보존과 같은 값.
+# 보관된 모든 행을 매번 다시 쓰므로 행마다 조정 시점이 달라지던 문제가 생기지 않는다.
+KEEP_DAYS = 120
+_COLUMNS = {"open": "Open", "high": "High", "low": "Low", "close": "Close", "adj": "Adj Close",
+            "volume": "Volume", "split": "Stock Splits"}
+
+
+def _bars(df) -> dict[str, np.ndarray]:
+    """yfinance 표 → price_math 가 읽는 배열. 날짜는 거래소 현지 날짜"""
+    days = df.index.tz_localize(None).values.astype("datetime64[D]").astype(np.int64)
+    return {"days": days, **{name: df[column].to_numpy(float) for name, column in _COLUMNS.items()}}
 
 
 async def collect_prices(
     db: AsyncSession,
     market_code: str = "US",
-    days: int = 90,
+    days: int = FETCH_DAYS,
     offset: int = 0,
     limit: int = 300,
 ) -> dict:
     result = await db.execute(
-        select(Stock)
+        # 객체가 아니라 값으로 읽는다 — 한 종목이 DB 오류로 rollback 되면 객체는 만료돼
+        # 뒤따르는 종목까지 모두 실패한다.
+        select(Stock.id, Stock.symbol)
         .join(Market)
         .where(Market.code == market_code, Stock.is_active == True)
         # ⚠️ ORDER BY 필수 — 워커가 offset 0,100,200... 으로 나눠 부르는데, 정렬이 없으면
@@ -28,7 +48,7 @@ async def collect_prices(
         .offset(offset)
         .limit(limit)
     )
-    stocks = result.scalars().all()
+    stocks = result.all()
 
     if not stocks:
         return {"collected": 0, "skipped": 0, "errors": 0, "total_in_batch": 0}
@@ -40,6 +60,7 @@ async def collect_prices(
     end_date = now + timedelta(days=1)
     start_str = start_date.strftime("%Y-%m-%d")
     end_str = end_date.strftime("%Y-%m-%d")
+    keep_from = now.date() - timedelta(days=KEEP_DAYS)
     # 거래소 현지 기준 아직 마감 안 된 세션의 봉은 버린다 — 배치 도중 현지 자정을 넘기면
     # 뒤쪽 종목만 다음 날짜 봉을 받아 데이터 계약이 끊긴다(session_math 참조).
     # 배치 시작 시 한 번만 잡는다 — 같은 배치 안에서 경계가 바뀌지 않게.
@@ -48,41 +69,37 @@ async def collect_prices(
     collected = 0
     skipped = 0
     errors = 0
+    filled = 0        # 비어 온 마지막 종가를 채운 종목
+    raws, kinds = [], {}
 
     for stock in stocks:
         try:
             ticker = yf.Ticker(stock.symbol)
-            df = ticker.history(start=start_str, end=end_str, auto_adjust=True)
+            # 조정하지 않은 값으로 받는다 — 점검 계산에는 분할만 조정한 종가(거래대금)와
+            # 모두 조정한 종가(수익률)가 둘 다 필요하다. DB 에 넣는 값은 전과 같다(db_rows).
+            df = ticker.history(start=start_str, end=end_str, auto_adjust=False, actions=True)
 
             if df is None or df.empty:
                 skipped += 1
                 continue
+            if unclosed_from is not None:
+                df = df[df.index.date < unclosed_from]
+
+            received, meta = _bars(df), ticker.history_metadata
+            traded_at = meta.get("regularMarketTime")
+            bars = fill_last_close(received, meta.get("regularMarketPrice"), traded_at.date() if hasattr(traded_at, "date") else None)
+            filled += bars is not received
+            raw = raw_series(stock.symbol, bars)
+            if raw is not None:
+                raws.append(raw)
+                kinds[stock.symbol] = meta.get("instrumentType")
 
             # 장중이거나 미완성 봉이면 yfinance 가 OHLC 를 NaN 으로 준다.
-            # 그대로 저장하면 수익률 계산이 오염되므로 버린다.
-            df = df.dropna(subset=["Open", "High", "Low", "Close"])
-            df = df.fillna({"Volume": 0})
-            if unclosed_from is not None:
-                df = df[[ts.date() < unclosed_from for ts in df.index]]
-            if df.empty:
+            # 그대로 저장하면 수익률 계산이 오염되므로 db_rows 가 버린다.
+            rows = db_rows(stock.id, bars, keep_from)
+            if not rows:
                 skipped += 1
-                continue
-
-            rows = [
-                {
-                    "stock_id": stock.id,
-                    "date": date_idx.date(),
-                    "open": float(row["Open"]),
-                    "high": float(row["High"]),
-                    "low": float(row["Low"]),
-                    "close": float(row["Close"]),
-                    "volume": int(row["Volume"]),
-                    "adj_close": float(row["Close"]),
-                }
-                for date_idx, row in df.iterrows()
-            ]
-
-            if rows:
+            else:
                 await db.execute(
                     text("""
                         INSERT INTO price_daily (stock_id, date, open, high, low, close, volume, adj_close)
@@ -91,7 +108,7 @@ async def collect_prices(
                             open = EXCLUDED.open, high = EXCLUDED.high,
                             low = EXCLUDED.low, close = EXCLUDED.close,
                             volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close
-                        -- 매 런 90일치를 다시 받으므로 값이 같은 행까지 UPDATE 하면 런마다 수십만
+                        -- 매 런 120일치를 다시 쓰므로 값이 같은 행까지 UPDATE 하면 런마다 수십만
                         -- 행이 새로 써져 죽은 행이 쌓인다(Neon 512MB 한도에서 price_daily 115→139MB).
                         -- 소급 조정(배당·스플릿)이나 당일 거래량 보정처럼 바뀐 행만 쓴다.
                         WHERE (price_daily.open, price_daily.high, price_daily.low,
@@ -110,5 +127,10 @@ async def collect_prices(
             await db.rollback()
             errors += 1
 
-    logger.info(f"Price batch [offset={offset} limit={limit}]: {collected} rows, {skipped} skipped, {errors} errors")
-    return {"collected": collected, "skipped": skipped, "errors": errors, "total_in_batch": len(stocks)}
+    try:
+        run_cache.save_prices(market_code, offset, raws, kinds)
+    except Exception as e:  # 점검용 파일 때문에 가격 수집이 멈추면 안 된다
+        logger.error(f"점검용 가격 저장 실패 [offset={offset}]: {e}")
+
+    logger.info(f"Price batch [offset={offset} limit={limit}]: {collected} rows, {skipped} skipped, {errors} errors, {filled} filled")
+    return {"collected": collected, "skipped": skipped, "errors": errors, "filled": filled, "total_in_batch": len(stocks)}

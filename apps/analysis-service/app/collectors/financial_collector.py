@@ -2,11 +2,11 @@ import logging
 from datetime import datetime, date, timedelta
 import yfinance as yf
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, case
+from sqlalchemy import select, func, case, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.models.db_models import Stock, Market, FinancialMetrics, QuarterlyFinancials, AnalystEstimate
 from app.collectors.financial_math import (
-    PBR_MAX, PER_MAX, derive_ratio, extract_equity, safe_amount, safe_float,
+    PBR_MAX, PER_MAX, derive_ratio, extract_equity, implied_shares, safe_amount, safe_float,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,6 +79,9 @@ async def collect_financials(
         )
         latest_q = {sid: pe for sid, pe in q_rows.all()}
 
+    # 종목 점검이 미국 시가총액에 쓸 주식 수를 함께 남긴다(한국은 거래소 목록이 준다). 표가 없는 DB 면 넘어간다
+    keep_shares = market_code == "US" and (await db.execute(text("SELECT to_regclass('stock_facts')"))).scalar() is not None
+
     collected = 0
     quarters_saved = 0
     skipped = 0
@@ -139,6 +142,8 @@ async def collect_financials(
             # 애널리스트 추정치 — 종목 상세의 Forward P/E·시나리오 표시용(스코어링 미사용).
             # 같은 `info` 에 있으므로 추가 호출 없이 적재한다. 값이 하나라도 있을 때만.
             await _upsert_estimates(db, stock.id, info)
+            if keep_shares:
+                await _upsert_shares(db, stock.id, info)
 
             if per is None:
                 per = derive_ratio(market_cap, net_income, PER_MAX)
@@ -228,6 +233,20 @@ async def _upsert_estimates(db: AsyncSession, stock_id: int, info: dict) -> None
     vals["updated_at"] = datetime.utcnow()
     stmt = pg_insert(AnalystEstimate).values(stock_id=stock_id, **vals)
     await db.execute(stmt.on_conflict_do_update(index_elements=["stock_id"], set_=vals))
+
+
+async def _upsert_shares(db: AsyncSession, stock_id: int, info: dict) -> None:
+    """상장 주식 수와 재무 통화를 stock_facts 에 남긴다. 값이 없으면 지난 값을 둔다.
+
+    통화를 함께 두는 까닭: 달러로 거래되지만 재무는 다른 통화로 내는 회사(TSM 등)의
+    순이익을 달러로 보여 주면 틀린다."""
+    shares = implied_shares(info)
+    if shares is None:
+        return
+    await db.execute(text("""
+        INSERT INTO stock_facts (stock_id, shares, shares_date, fin_currency) VALUES (:id, :shares, :today, :currency)
+        ON CONFLICT (stock_id) DO UPDATE SET shares = excluded.shares, shares_date = excluded.shares_date, fin_currency = excluded.fin_currency"""),
+        {"id": stock_id, "shares": shares, "today": date.today(), "currency": (info.get("financialCurrency") or "")[:3] or None})
 
 
 async def _upsert_quarterly(db: AsyncSession, stock_id: int, ticker) -> int:

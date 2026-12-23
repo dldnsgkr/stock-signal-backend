@@ -8,7 +8,7 @@ load_dotenv()                       # 로컬 개발: ./apps/analysis-service/.en
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import collect, analysis, translate, backtest, briefing
+from app.routers import collect, analysis, translate, backtest, briefing, checkup
 from app.config import settings
 
 app = FastAPI(
@@ -29,6 +29,7 @@ app.include_router(analysis.router)
 app.include_router(translate.router)
 app.include_router(backtest.router)
 app.include_router(briefing.router)
+app.include_router(checkup.router)
 
 
 @app.get("/health")

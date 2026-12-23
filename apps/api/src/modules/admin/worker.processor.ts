@@ -8,6 +8,7 @@ import axios from 'axios';
 import { throwForRetryPolicy } from '../../common/job-errors';
 import { AlertService } from '../alert/alert.service';
 import { isSessionAlreadyScored } from './session-guard';
+import { checkupAlert, checkupFailure } from './checkup-alert';
 
 // 벤치마크 = 동일가중 유니버스 지수 (macro_indicators.indicator_type, 시장은 market_code 로 구분).
 //
@@ -44,6 +45,8 @@ const FINANCIAL_BATCH = 200;
 const NEWS_MAX_STOCKS = 150;        // 뉴스: ~5분 이내 완료
 const FINANCIAL_MAX_STOCKS = 2000;  // 재무: ~40분
 const PRICE_MAX_STOCKS = Infinity;  // 주가: 빠르므로 전체
+
+const CHECKUP_TIMEOUT_MS = 300_000; // 종목 점검: 보통 30초 안
 
 async function safeProgress(job: Job, pct: number) {
   try { await job.progress(pct); } catch { /* job key expired, ignore */ }
@@ -551,6 +554,24 @@ export class PipelineProcessor {
     }
   }
 
+  /**
+   * 종목 점검 — 이번 실행에서 받은 시세(분석 서비스의 임시 파일)로 계산해 저장한다.
+   * 보류되거나 실패해도 예외를 던지지 않는다. 시그널 생성은 이 결과와 상관없이 이어져야 한다.
+   */
+  private async runCheckup(market: string): Promise<void> {
+    let alert;
+    try {
+      const analysisUrl = this.config.get('ANALYSIS_SERVICE_URL', 'http://localhost:8000');
+      const result = await callAnalysis(`${analysisUrl}/checkup/run`, { market }, CHECKUP_TIMEOUT_MS);
+      this.logger.log(`[Pipeline] Checkup ${market}: ${JSON.stringify(result)}`);
+      alert = checkupAlert(result);
+    } catch (err) {
+      alert = checkupFailure(err);
+      this.logger.error(`[Pipeline] Checkup ${market} failed: ${alert.detail}`);
+    }
+    if (alert) await this.alert.send({ ...alert, market }).catch(e => this.logger.error(`Checkup alert failed: ${e}`));
+  }
+
   @Process({ name: 'run', concurrency: 2 })
   async handleRunPipeline(job: Job<{ market: string; currentStep?: string; skipIfSessionScored?: boolean }>) {
     const { market } = job.data;
@@ -564,7 +585,13 @@ export class PipelineProcessor {
       attempts: 3, timeout: 120000,
       backoff: { type: 'exponential', delay: 5000 },
     });
-    await slJob.finished();
+    const listed = await slJob.finished();
+    if (listed?.errors > 0) {
+      await this.alert.send({
+        type: 'warning', title: '종목 목록을 갱신하지 못함 — 기존 목록으로 계속', market,
+        detail: `오류 ${listed.errors}건. 미국은 SEC_CONTACT 비밀값이 있는지 볼 것`,
+      });
+    }
     await safeProgress(job, 15);
 
     // Phase 2: 주가 + 뉴스 + 재무 + 거시 병렬 수집
@@ -656,6 +683,11 @@ export class PipelineProcessor {
         return { market, done: true, skipped: 'session-already-scored', session };
       }
     }
+
+    // Phase 2.7: 종목 점검 (시그널을 대신할 새 계산 — 실패해도 시그널은 계속)
+    try { await job.update({ market, currentStep: 'checkup' }); } catch {}
+    this.logger.log(`[Pipeline] Phase 2.7: checkup`);
+    await this.runCheckup(market);
 
     // Phase 3: 추천 시그널 생성
     try { await job.update({ market, currentStep: 'recommendations' }); } catch {}

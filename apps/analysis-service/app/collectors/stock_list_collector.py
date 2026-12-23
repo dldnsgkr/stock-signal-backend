@@ -1,15 +1,13 @@
 import logging
+import os
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from app.collectors.price_math import parse_listing
+from app.engine import run_cache
 from app.models.db_models import Stock, Market
 
 logger = logging.getLogger(__name__)
-
-SEC_HEADERS = {
-    "User-Agent": "StockSignal dldnsgkr3326@gmail.com",
-    "Accept": "application/json",
-}
 
 SEC_MAIN_EXCHANGES = {"Nasdaq", "NYSE", "NYSE Arca", "NYSE American"}
 EXCHANGE_MAP = {
@@ -21,6 +19,11 @@ EXCHANGE_MAP = {
 
 
 async def collect_stock_list(db: AsyncSession, market_code: str = "US") -> dict:
+    # 실행의 첫 순서다 — 지난 실행이 남긴 점검용 원자료를 비운다
+    try:
+        run_cache.reset(market_code)
+    except OSError as e:
+        logger.error(f"점검용 임시 파일을 비우지 못함: {e}")
     if market_code == "US":
         return await _collect_us_stocks(db)
     elif market_code == "KR":
@@ -36,12 +39,18 @@ async def _collect_us_stocks(db: AsyncSession) -> dict:
 
     stocks = {}
 
+    # SEC 는 요청에 연락처가 없으면 거절한다(403). 저장소가 공개라 코드에 적지 않고 환경변수로 받는다
+    contact = os.getenv("SEC_CONTACT")
+    if not contact:
+        logger.error("SEC_CONTACT 가 없어 미국 종목 목록을 갱신하지 못함 — 기존 목록으로 계속")
+        return {"added": 0, "updated": 0, "errors": 1}
+
     # SEC EDGAR company_tickers_exchange.json — 미국 전체 상장 종목
     try:
         async with httpx.AsyncClient(timeout=30) as client:
             resp = await client.get(
                 "https://www.sec.gov/files/company_tickers_exchange.json",
-                headers=SEC_HEADERS,
+                headers={"User-Agent": f"StockSignal {contact}", "Accept": "application/json"},
             )
         resp.raise_for_status()
         data = resp.json()
@@ -84,6 +93,7 @@ async def _collect_kr_stocks(db: AsyncSession) -> dict:
         return {"added": 0, "updated": 0, "errors": 1}
 
     stocks = {}
+    listing = {}
 
     try:
         import FinanceDataReader as fdr
@@ -103,6 +113,7 @@ async def _collect_kr_stocks(db: AsyncSession) -> dict:
                         "industry": None,
                         "exchange": "KRX",
                     }
+                listing |= parse_listing(df.to_dict("records"), suffix)
                 logger.info(f"{market_name}: {len(df)}개 로드")
             except Exception as e:
                 logger.error(f"{market_name} 로드 실패: {e}")
@@ -110,6 +121,13 @@ async def _collect_kr_stocks(db: AsyncSession) -> dict:
     except Exception as e:
         logger.error(f"FinanceDataReader 로드 실패: {e}")
         return {"added": 0, "updated": 0, "errors": 1}
+
+    # 상장 주식 수·종가·등락률은 점검 계산이 쓴다(시가총액, 가격 대조). 못 받으면 마지막 주식 수로 계산한다
+    if listing:
+        try:
+            run_cache.save_listing("KR", listing)
+        except OSError as e:
+            logger.error(f"점검용 거래소 목록 저장 실패: {e}")
 
     logger.info(f"KR 전체: {len(stocks)}개")
     return await _upsert_stocks(db, market, stocks, "KR")
