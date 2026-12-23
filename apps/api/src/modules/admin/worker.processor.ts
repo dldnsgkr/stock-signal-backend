@@ -6,10 +6,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import axios from 'axios';
 import { throwForRetryPolicy } from '../../common/job-errors';
-import { EmailService, SellSignalPayload } from '../alert/email.service';
-import { PushService } from '../alert/push.service';
 import { AlertService } from '../alert/alert.service';
-import { SubscriptionService } from '../subscriptions/subscription.service';
 import { isSessionAlreadyScored } from './session-guard';
 
 // 벤치마크 = 동일가중 유니버스 지수 (macro_indicators.indicator_type, 시장은 market_code 로 구분).
@@ -30,72 +27,6 @@ const BENCHMARK_INDICATOR = 'EW_INDEX';
 async function callAnalysis(url: string, data: object, timeoutMs = 600000): Promise<any> {
   const res = await axios.post(url, data, { timeout: timeoutMs });
   return res.data;
-}
-
-// 관심종목 타겟 푸시: signals 에 든 종목을 watchlist 에 담은 유저에게 개별 알림.
-// 유저 개인 설정(BUY/SELL 토글, 최소 점수) 반영. 유저당 1건으로 묶어 스팸 방지.
-// push 미설정/미구독이면 sendToUsers 가 자동 no-op.
-async function dispatchWatchlistPush(
-  prisma: PrismaService,
-  push: PushService,
-  logger: Logger,
-  signals: { stockId: number; symbol: string; score?: number }[],
-  action: 'BUY' | 'SELL',
-  market: string,
-): Promise<void> {
-  const stockIds = [...new Set(signals.map(s => s.stockId))];
-  if (stockIds.length === 0) return;
-  const infoOf = new Map(signals.map(s => [s.stockId, { symbol: s.symbol, score: s.score }]));
-
-  const watchers = await prisma.watchlistItem.findMany({
-    where: { stockId: { in: stockIds } },
-    select: { userId: true, stockId: true },
-  });
-  if (watchers.length === 0) return;
-
-  // 대상 유저들의 개인 설정 일괄 조회 (없으면 기본값: 둘 다 on, 점수 제한 없음)
-  const watcherIds = [...new Set(watchers.map(w => w.userId))];
-  const settingsRows = await prisma.userSettings.findMany({ where: { userId: { in: watcherIds } } });
-  const settingsOf = new Map(settingsRows.map(s => [s.userId, s]));
-
-  // userId -> 알림 대상 심볼 목록 (설정 필터 적용)
-  const byUser = new Map<number, string[]>();
-  for (const w of watchers) {
-    const st = settingsOf.get(w.userId);
-    const alertOnBuy = st?.alertOnBuy ?? true;
-    const alertOnSell = st?.alertOnSell ?? true;
-    const minScore = st?.minAlertScore ?? null;
-
-    if (action === 'BUY' && !alertOnBuy) continue;
-    if (action === 'SELL' && !alertOnSell) continue;
-
-    const info = infoOf.get(w.stockId);
-    if (!info) continue;
-    // BUY 는 최소 점수 필터. SELL 은 토글만.
-    if (action === 'BUY' && minScore != null && (info.score ?? 0) < minScore) continue;
-
-    const list = byUser.get(w.userId) ?? [];
-    if (!list.includes(info.symbol)) list.push(info.symbol);
-    byUser.set(w.userId, list);
-  }
-
-  const label = action === 'BUY' ? '매수' : '청산';
-  const emoji = action === 'BUY' ? '📈' : '📉';
-  let sentUsers = 0;
-  for (const [userId, symbols] of byUser) {
-    if (symbols.length === 0) continue;
-    const head = symbols.slice(0, 3).join(', ');
-    const more = symbols.length > 3 ? ` 외 ${symbols.length - 3}` : '';
-    const title = `${emoji} 관심종목 ${label} 시그널`;
-    const body = `${head}${more}에 ${label} 시그널이 발생했습니다`;
-    await push.sendToUsers([userId], { title, body, url: `/watchlist`, tag: `watchlist-${action}-${market}` });
-    // 알림 이력 기록 (푸시 구독 여부와 무관하게 남긴다 — 이력 페이지용)
-    await prisma.notificationLog.create({
-      data: { userId, kind: action, title, body, url: '/watchlist', market },
-    }).catch(() => {});
-    sentUsers++;
-  }
-  logger.log(`Watchlist ${action} push: ${sentUsers} user(s) for ${market}`);
 }
 
 // 배치 크기는 **HTTP 타임아웃(600초) 대비 여유**로 정한다.
@@ -267,9 +198,6 @@ export class RecommendationProcessor {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
-    private readonly email: EmailService,
-    private readonly push: PushService,
-    private readonly subscriptions: SubscriptionService,
   ) {}
 
   @Process('generate')
@@ -355,69 +283,13 @@ export class RecommendationProcessor {
 
       this.logger.log(`Saved ${recommendations.length} recommendations for run ${run.id}`);
 
-      // BUY 시그널 구독자에게 이메일 발송 (비동기, 실패해도 job은 성공)
-      const buyRecs = recommendations.filter((r: any) => r.action === 'BUY');
-      this.sendAlertEmails(market, buyRecs).catch(e =>
-        this.logger.error(`Alert email dispatch error: ${e}`),
-      );
-
-      // 브라우저 푸시 — 데일리 시그널 요약 (비동기, job 실패에 영향 없음)
-      if (buyRecs.length > 0) {
-        const top = buyRecs[0];
-        const bTitle = `📈 ${market} 매수 시그널 ${buyRecs.length}건`;
-        // '신뢰도 XX%' 로 쓰지 말 것 — 적중 확률이 아닌데 % 가 확률로 읽힌다.
-        // 화면 카드는 2026-08-08 에 '전략 일치도' 로 바꿨는데 알림 본문만 남아 있었다.
-        const bBody = `최고 점수: ${top.symbol} ${Number(top.score).toFixed(1)}점 (전략 일치도 ${top.confidence})`;
-        const bUrl = `/recommendations?market=${market}&action=BUY`;
-        this.push.sendToAll({ title: bTitle, body: bBody, url: bUrl, tag: `buy-signals-${market}` })
-          .catch(e => this.logger.error(`BUY push failed: ${e}`));
-        this.prisma.notificationLog.create({
-          data: { userId: null, kind: 'BROADCAST', title: bTitle, body: bBody, url: bUrl, market },
-        }).catch(() => {});
-
-        // 관심종목 타겟 푸시 — 내가 담은 종목에 BUY 가 뜨면 개별 알림
-        dispatchWatchlistPush(this.prisma, this.push, this.logger, buyRecs, 'BUY', market)
-          .catch(e => this.logger.error(`Watchlist BUY push failed: ${e}`));
-      }
-
+      // 매수·매도 알림은 2026-12-23 중단 — 시그널이 10년 시험(한국)에서 불합격했다.
+      // 워크스페이스 docs/superpowers/specs/2026-12-22-stock-checkup-design.md
       return { runId: run.id, count: recommendations.length };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.error(`Recommendation generation failed: ${msg}`);
       throw err;
-    }
-  }
-
-  private async sendAlertEmails(market: string, buyRecs: any[]) {
-    for (const rec of buyRecs) {
-      try {
-        const subscribers = await this.subscriptions.getActiveSubscribers(rec.stockId);
-        if (subscribers.length === 0) continue;
-
-        const stock = await this.prisma.stock.findUnique({
-          where: { id: rec.stockId },
-          select: { symbol: true, name: true },
-        });
-        if (!stock) continue;
-
-        const reasons: string[] = Array.isArray(rec.reasons) ? rec.reasons : [];
-        for (const email of subscribers) {
-          await this.email.sendBuySignalAlert(email, {
-            symbol: stock.symbol,
-            name: stock.name,
-            market,
-            score: Number(rec.score),
-            confidence: Number(rec.confidence),
-            entryPrice: Number(rec.entryPrice),
-            reasons,
-          });
-        }
-        if (subscribers.length > 0) {
-          this.logger.log(`Sent BUY alert for ${stock.symbol} to ${subscribers.length} subscriber(s)`);
-        }
-      } catch (e) {
-        this.logger.error(`Failed to send alert for stockId=${rec.stockId}: ${e}`);
-      }
     }
   }
 }
@@ -480,9 +352,6 @@ export class SellSignalProcessor {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
-    private readonly email: EmailService,
-    private readonly push: PushService,
-    private readonly subscriptions: SubscriptionService,
   ) {}
 
   @Process('check')
@@ -565,75 +434,8 @@ export class SellSignalProcessor {
 
     this.logger.log(`Generated ${sellSignals.length} SELL signals for ${market}`);
 
-    // SELL 시그널 구독자에게 이메일 발송 (비동기, job 실패에 영향 없음)
-    this.sendSellAlertEmails(market, sellSignals, entryPriceMap).catch(e =>
-      this.logger.error(`SELL alert email dispatch error: ${e}`),
-    );
-
-    // 브라우저 푸시 — SELL 요약
-    {
-      const sTitle = `📉 ${market} 청산 시그널 ${sellSignals.length}건`;
-      const sBody = `미결제 BUY ${openBuys.length}건 중 ${sellSignals.length}건 청산 판정`;
-      const sUrl = `/recommendations?market=${market}&action=SELL`;
-      this.push.sendToAll({ title: sTitle, body: sBody, url: sUrl, tag: `sell-signals-${market}` })
-        .catch(e => this.logger.error(`SELL push failed: ${e}`));
-      this.prisma.notificationLog.create({
-        data: { userId: null, kind: 'BROADCAST', title: sTitle, body: sBody, url: sUrl, market },
-      }).catch(() => {});
-    }
-
-    // 관심종목 타겟 푸시 — 심볼 조회 후 전달 (SELL 은 점수 필터 미적용, 토글만)
-    (async () => {
-      const sellStockIds = [...new Set(sellSignals.map((s: any) => s.stock_id))];
-      const stocks = await this.prisma.stock.findMany({
-        where: { id: { in: sellStockIds } },
-        select: { id: true, symbol: true },
-      });
-      const signals = stocks.map(st => ({ stockId: st.id, symbol: st.symbol }));
-      await dispatchWatchlistPush(this.prisma, this.push, this.logger, signals, 'SELL', market);
-    })().catch(e => this.logger.error(`Watchlist SELL push failed: ${e}`));
-
+    // 매도 알림도 보내지 않는다 (위 generate-recommendations 의 주석 참고)
     return { checked: openBuys.length, generated: sellSignals.length };
-  }
-
-  private async sendSellAlertEmails(market: string, sellSignals: any[], entryPriceMap: Map<number, any>) {
-    for (const s of sellSignals) {
-      try {
-        const subscribers = await this.subscriptions.getActiveSubscribers(s.stock_id);
-        if (subscribers.length === 0) continue;
-
-        const stock = await this.prisma.stock.findUnique({
-          where: { id: s.stock_id },
-          select: { symbol: true, name: true },
-        });
-        if (!stock) continue;
-
-        const buyRec = await this.prisma.recommendation.findUnique({
-          where: { id: s.buy_recommendation_id },
-          select: { score: true },
-        });
-
-        const payload: SellSignalPayload = {
-          symbol: stock.symbol,
-          name: stock.name,
-          market,
-          buyScore: buyRec ? Number(buyRec.score) : 0,
-          currentScore: Number(s.current_score),
-          entryPrice: Number(entryPriceMap.get(s.buy_recommendation_id) ?? s.exit_price),
-          exitPrice: s.exit_price != null ? Number(s.exit_price) : null,
-          reasons: Array.isArray(s.reasons) ? s.reasons : [],
-        };
-
-        for (const emailAddr of subscribers) {
-          await this.email.sendSellSignalAlert(emailAddr, payload);
-        }
-        if (subscribers.length > 0) {
-          this.logger.log(`Sent SELL alert for ${stock.symbol} to ${subscribers.length} subscriber(s)`);
-        }
-      } catch (e) {
-        this.logger.error(`Failed to send SELL alert for stockId=${s.stock_id}: ${e}`);
-      }
-    }
   }
 }
 
