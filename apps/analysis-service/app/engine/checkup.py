@@ -35,7 +35,7 @@ MAX_REPEATED = 0.20                        # 종가가 전날과 똑같은 대�
 MAX_MISSING = 0.05                         # 직전 거래일에 있던 시세가 기준일에 없는 비율
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
-MAX_DISAGREE = 0.02                        # 거래소 목록과 등락률이 3%p 넘게 다른 대상 종목 비율
+MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
 EPOCH = date(1970, 1, 1)
@@ -53,10 +53,9 @@ class Raw(NamedTuple):
 
 
 class Listed(NamedTuple):
-    """거래소 목록 한 줄. 마감 전 목록은 종가와 등락률이 비어 있다"""
+    """거래소 목록 한 줄"""
     shares: float
-    close: float | None
-    change: float | None   # 0.0421 꼴
+    base: float | None     # 오늘의 기준가(보통 어제 종가, 권리락이면 낮춘 값). 장 전 목록에는 없다
 
 
 @dataclass
@@ -86,7 +85,7 @@ class Result:
     loss_two_years: np.ndarray
     facts: dict[str, np.ndarray]
     hold: list[str]        # 비어 있으면 내보낸다
-    notes: list[str]       # 운영 알림에 적을 말
+    notes: list[str]       # check_runs 에 남길 말
 
 
 def is_common(market: str, symbol: str, name: str, kind: str | None) -> bool:
@@ -292,7 +291,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": burst}
         known |= {"DOWNTREND": ~np.isnan(trend), "VOLUME": age >= 65}
 
-    hold, notes = _inspect(p, common, eligible, change, listing, status, usual_count)
+    hold, notes = _inspect(p, common, eligible, listing, status, usual_count)
     codes = REASONS[p.market]
     out = [s == "OK" for s in status]
     return Result(
@@ -308,7 +307,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         hold=hold, notes=notes)
 
 
-def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray, change: np.ndarray,
+def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
              listing: dict[str, Listed] | None, status: list[str], usual_count: float | None) -> tuple[list[str], list[str]]:
     """그날 자료를 믿을 수 있는가 (spec 7.3). 한 종목만 어긋나면 status 를 PRICE_CHECK 로 바꾼다"""
     hold, notes = [], []
@@ -328,21 +327,24 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray, change: np.ndar
     silent = float((traded & p.present[t] & (p.volume[t] == 0)).sum() / max(traded.sum(), 1))
     if silent > MAX_SILENT:
         hold.append(f"오늘 거래량이 비어 있는 종목 {silent:.0%}")
-    if usual_count and eligible.sum() < MIN_OF_USUAL * usual_count:
+    if not eligible.any():
+        hold.append("대상 종목이 하나도 없음")
+    elif usual_count and eligible.sum() < MIN_OF_USUAL * usual_count:
         hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {usual_count:,.0f}개)")
     if p.market != "KR":
         return hold, notes
+    # 목록의 '현재가' 는 쓰지 않는다 — 파이프라인이 도는 시각에는 장중 값이거나 시간외 가격이 섞여 있다(2026-12 실측).
+    # 기준가는 언제 만들어진 목록이든 같다. 어긋나면 어제 종가가 틀렸거나 권리락·분할이 반영되지 않은 것이라 오늘 등락률을 믿을 수 없다
     rows = [(listing or {}).get(s) for s in p.symbols]
-    quoted = np.array([r.close if r and r.close else np.nan for r in rows])
-    stated = np.array([r.change if r and r.change is not None else np.nan for r in rows])
+    base = np.array([r.base if r and r.base else np.nan for r in rows])
     with np.errstate(all="ignore"):
-        same = np.nan_to_num(np.abs(p.close[t] / quoted - 1), nan=1.0) < LISTING_SAME
-        differs = eligible & (np.nan_to_num(np.abs(change - stated)) > LISTING_GAP)
-    if (same & eligible).sum() / count < LISTING_FRESH:
-        notes.append("거래소 목록이 없음" if not listing else "거래소 목록이 마감 전 것이라 비교하지 않음")
+        gap = np.abs(p.close[t - 1] / base - 1)
+    if (eligible & (np.nan_to_num(gap, nan=1.0) < LISTING_SAME)).sum() / count < LISTING_FRESH:
+        notes.append("거래소 목록이 없거나 다른 날의 것이라 비교하지 않음")
         return hold, notes
+    differs = eligible & (np.nan_to_num(gap) > LISTING_GAP)
     if differs.sum() / count > MAX_DISAGREE:
-        hold.append(f"거래소와 등락률이 다른 종목 {differs.sum() / count:.0%}")
+        hold.append(f"어제 종가가 거래소와 다른 종목 {differs.sum() / count:.0%}")
     for j in np.where(differs)[0]:
         status[j] = "PRICE_CHECK"
     return hold, notes

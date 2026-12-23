@@ -326,12 +326,15 @@ def test_hold_when_far_fewer_stocks_than_usual(usual, held):
     assert bool(r.hold) is held
 
 
-def listing_for(raws, wrong=0, stale=0, empty=False):
-    out = {}
-    for i, s in enumerate(raws):
-        change = s.close[-1] / s.close[-2] - 1
-        out[s.symbol] = Listed(1e6, None if empty else s.close[-1] * (0.9 if i < stale else 1.0), None if empty else change + (0.05 if i < wrong else 0))
-    return out
+def test_hold_when_nothing_is_eligible():
+    """거래소 목록을 한 번도 못 받아 주식 수를 모르는 첫날 — 0종목을 '정상' 으로 내보내지 않는다"""
+    _, r = run("KR", crowd(), shares=np.nan)
+    assert r.hold and "OK" not in r.status
+
+
+def listing_for(raws, wrong=0, off=0):
+    """거래소 기준가(= 어제 종가). wrong 종목은 5%, off 종목은 1% 어긋난다"""
+    return {s.symbol: Listed(1e6, s.close[-2] * (1.05 if i < wrong else 1.01 if i < off else 1.0)) for i, s in enumerate(raws)}
 
 
 def test_one_wrong_price_is_only_that_stock():
@@ -347,16 +350,21 @@ def test_hold_when_listing_disagrees():
     assert not run("KR", raws, listing=listing_for(raws, wrong=2))[1].hold
 
 
-def test_early_listing_is_not_compared():
+def test_listing_that_cannot_be_compared_is_skipped():
+    """다른 날의 목록이 온 날(기준가가 대부분 다르다), 장 전 목록, 목록이 없는 날 — 보류하지 않고 기록만 남긴다"""
     raws = crowd(100)
-    for early in (listing_for(raws, wrong=50, stale=31), listing_for(raws, empty=True)):
-        _, r = run("KR", raws, listing=early)
+    for listing in (listing_for(raws, wrong=20, off=31), {s.symbol: Listed(1e6, None) for s in raws}, None):
+        _, r = run("KR", raws, listing=listing)
         assert not r.hold and "PRICE_CHECK" not in r.status and r.notes
+    assert run("KR", raws, listing=listing_for(raws, off=30))[1].notes == []
 
 
-def test_missing_listing_is_noted():
-    _, r = run("KR", crowd(), listing=None)
-    assert not r.hold and r.notes
+def test_ex_rights_day_yahoo_missed_is_price_check():
+    """권리락으로 기준가가 10% 낮아졌는데 야후가 어제 종가를 고치지 않은 종목 — 등락률이 틀리게 나온다"""
+    raws = crowd(100)
+    listing = listing_for(raws) | {raws[7].symbol: Listed(1e6, raws[7].close[-2] * .9)}
+    panel, r = run("KR", raws, listing=listing)
+    assert [panel.symbols[j] for j, s in enumerate(r.status) if s == "PRICE_CHECK"] == [raws[7].symbol]
 
 
 # ── 출시 뒤 채점 ────────────────────────────────────────────

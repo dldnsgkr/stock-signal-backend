@@ -2,6 +2,7 @@
 from datetime import date
 
 import numpy as np
+import pytest
 
 from app.collectors.price_math import db_rows, parse_listing, raw_series
 from app.engine.checkup import EPOCH, Listed
@@ -61,16 +62,18 @@ def test_raw_is_none_without_any_price():
 
 
 # ── 거래소 목록 ─────────────────────────────────────────
-def test_listing_reads_both_column_spellings():
-    new = {"Code": "5930", "Stocks": 5919637922, "Close": "71,900", "ChangesRatio": 4.21}
-    old = {"Code": "000660", "Stocks": "728,002,365", "Close": 180000, "ChagesRatio": "-1.5"}
-    assert parse_listing([new, old], ".KS") == {"005930.KS": Listed(5919637922.0, 71900.0, 0.0421),
-                                                "000660.KS": Listed(728002365.0, 180000.0, -0.015)}
+def test_listing_gives_the_base_price():
+    """기준가 = 현재가 - 전일 대비. 목록이 장중에 만들어졌든 시간외 가격이 섞였든 늘 같은 값이다"""
+    noon = {"Code": "5930", "Stocks": 5919637922, "Close": "71,900", "Changes": "-600"}
+    evening = {"Code": "000660", "Stocks": "728,002,365", "Close": 180000, "Changes": 2500}
+    assert parse_listing([noon, evening], ".KS") == {"005930.KS": Listed(5919637922.0, 72500.0),
+                                                     "000660.KS": Listed(728002365.0, 177500.0)}
 
 
-def test_morning_listing_has_no_close():
-    row = {"Code": "0126Z0", "Stocks": 1000, "Close": "-", "ChangesRatio": "-"}
-    assert parse_listing([row], ".KQ") == {"0126Z0.KQ": Listed(1000.0, None, None)}
+@pytest.mark.parametrize("price", [{"Close": "-", "Changes": 0}, {"Close": NAN, "Changes": 0}, {"Close": 500}, {"Close": 500, "Changes": 500}])
+def test_listing_without_a_base_price(price):
+    """장이 열리기 전 목록은 현재가가 비어 있다. 주식 수는 쓴다"""
+    assert parse_listing([{"Code": "0126Z0", "Stocks": 1000, **price}], ".KQ") == {"0126Z0.KQ": Listed(1000.0, None)}
 
 
 def test_listing_without_shares_is_dropped():

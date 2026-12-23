@@ -19,7 +19,7 @@ from app.engine.checkup import EPOCH, RULE_VERSION, Panel, Result, build_panel, 
 NEW_WINDOW = 20           # 직전 이만큼의 거래일에 없던 이유만 '새로 생김'
 SCORE_SESSIONS = 60       # 산 날부터 세는 거래일
 USUAL_RUNS, USUAL_MIN = 20, 5
-FIN_STALE_DAYS = 14       # 한국 재무는 매주 갱신한다
+STALE_DAYS = 14           # 재무(매주)나 거래소 목록(매일)이 이보다 오래 안 오면 알린다
 
 FIN_COLUMNS = {
     "code": "text", "period_end": "date", "quarter": "int", "available_from": "date",
@@ -42,7 +42,7 @@ LIMITS = dict.fromkeys(("change_pct", "ret20", "from_high", "debt_ratio", "pbr",
 
 
 async def run(db: AsyncSession, market: str) -> dict:
-    """이번 실행에서 받은 시세로 마지막 거래일을 점검하고 저장한다"""
+    """이번 실행에서 받은 시세로 마지막 거래일을 점검하고 저장한다. notes 는 운영 알림으로 갈 말만 담는다"""
     raws, kinds = run_cache.load_prices(market)
     panel = build_panel(market, raws)
     listing = run_cache.load_listing(market)
@@ -55,16 +55,18 @@ async def run(db: AsyncSession, market: str) -> dict:
     panel_stocks = [stocks.get(symbol) for symbol in panel.symbols]
     common = np.array([s is not None and is_common(market, s.symbol, s.name, kinds.get(s.symbol)) for s in panel_stocks])
     shares = np.array([_shares_today(panel, j, s, listing) for j, s in enumerate(panel_stocks)])
-    fins, stale = await _kr_financials(db) if market == "KR" else (None, [])
+    fins, alerts = await _kr_financials(db) if market == "KR" else (None, [])
+    if market == "KR" and not listing:
+        alerts += _listing_age(stocks.values(), session)
 
     result = evaluate(panel, common, shares, listing, fins, await _usual_count(db, market, session))
-    notes, hold = [*result.notes, *stale], list(result.hold)
+    hold = list(result.hold)
     last_ok = await _last_ok(db, market)
     if last_ok and session < last_ok:
         hold.append(f"이미 점검한 {last_ok} 보다 앞선 시세만 있음")
 
     eligible = result.status.count("OK")
-    run_id = await _save_run(db, market, session, "HELD" if hold else "OK", eligible, " · ".join(hold + notes) or None)
+    run_id = await _save_run(db, market, session, "HELD" if hold else "OK", eligible, " · ".join(hold + alerts + result.notes) or None)
     if not hold:
         await _save_checks(db, market, session, run_id, panel, result, panel_stocks)
         await _save_facts(db, market, session, panel, result, panel_stocks, stocks, listing)
@@ -73,7 +75,7 @@ async def run(db: AsyncSession, market: str) -> dict:
     streak = await not_ok_streak(db, market)
     await db.commit()
     return {"status": "HELD" if hold else "OK", "session": session.isoformat(), "eligible": eligible,
-            "hold": hold, "notes": notes, "not_ok_streak": streak}
+            "hold": hold, "notes": alerts, "not_ok_streak": streak}
 
 
 async def record_failure(db: AsyncSession, market: str, error: Exception) -> int:
@@ -116,7 +118,14 @@ async def _kr_financials(db: AsyncSession) -> tuple[dict[str, list[Fin]], list[s
     if updated is None:
         return fins, ["한국 재무가 비어 있음"]
     days = (datetime.now() - updated).days
-    return fins, [f"한국 재무가 {days}일째 그대로임"] if days > FIN_STALE_DAYS else []
+    return fins, [f"한국 재무가 {days}일째 그대로임"] if days > STALE_DAYS else []
+
+
+def _listing_age(stocks, session: date) -> list[str]:
+    """목록은 열흘에 하루쯤 빠진다(정상) — 오래 이어질 때만 알린다"""
+    last = max((s.shares_date for s in stocks if s.shares_date), default=None)
+    days = (session - last).days if last else 0
+    return [f"거래소 목록을 {days}일째 못 받음"] if days > STALE_DAYS else []
 
 
 async def _usual_count(db: AsyncSession, market: str, session: date) -> float | None:

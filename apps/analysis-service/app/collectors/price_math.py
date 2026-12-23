@@ -49,11 +49,11 @@ def _number(value) -> float | None:
 
 
 def parse_listing(rows: Iterable[Mapping], suffix: str) -> dict[str, Listed]:
-    """FinanceDataReader 거래소 목록 → 종목별 주식 수·종가·등락률. 등락률 칸 이름은 판마다 다르다"""
+    """FinanceDataReader 거래소 목록 → 종목별 주식 수와 기준가(현재가 - 전일 대비)"""
     out = {}
     for row in rows:
-        shares, change = _number(row.get("Stocks")), _number(row.get("ChangesRatio", row.get("ChagesRatio")))
+        shares, price, change = (_number(row.get(k)) for k in ("Stocks", "Close", "Changes"))
         if row.get("Code") and shares:
-            out[f"{str(row['Code']).zfill(6)}{suffix}"] = Listed(
-                shares, _number(row.get("Close")), None if change is None else change / 100)
+            base = price - change if price and change is not None else 0
+            out[f"{str(row['Code']).zfill(6)}{suffix}"] = Listed(shares, base if base > 0 else None)
     return out

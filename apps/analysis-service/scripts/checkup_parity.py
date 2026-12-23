@@ -75,7 +75,7 @@ def main() -> int:
         for raw, _ in got:
             r = rows.get(raw.symbol[:6])
             if r:
-                listing[raw.symbol] = Listed(float(r["Stocks"]), float(r["Close"]), float(r["ChagesRatio"]) / 100)
+                listing[raw.symbol] = Listed(float(r["Stocks"]), float(r["Close"]) - float(r["Changes"]))
                 names[raw.symbol], shares[raw.symbol] = r["Name"], float(r["Stocks"])
     kinds = {raw.symbol: kind for raw, kind in got}
 

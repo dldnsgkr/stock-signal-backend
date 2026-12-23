@@ -56,7 +56,7 @@ def test_empty_batch_is_fine():
 def test_markets_do_not_mix_and_reset_clears_one():
     run_cache.save_prices("KR", 0, [raw("A", 3)], {"A": None})
     run_cache.save_prices("US", 0, [raw("B", 3)], {"B": None})
-    run_cache.save_listing("KR", {"A": Listed(1.0, 2.0, 0.03)})
+    run_cache.save_listing("KR", {"A": Listed(1.0, 2.0)})
     run_cache.reset("KR")
     assert run_cache.load_prices("KR") == ([], {}) and run_cache.load_listing("KR") is None
     assert [r.symbol for r in run_cache.load_prices("US")[0]] == ["B"]
@@ -70,7 +70,7 @@ def test_reset_leaves_other_files_alone(folder):
 
 
 def test_listing_comes_back_exactly():
-    want = {"005930.KS": Listed(5919637922.0, 71900.0, 0.0421), "0126Z0.KQ": Listed(1000.0, None, None)}
+    want = {"005930.KS": Listed(5919637922.0, 72500.0), "0126Z0.KQ": Listed(1000.0, None)}
     run_cache.save_listing("KR", want)
     assert run_cache.load_listing("KR") == want
 
