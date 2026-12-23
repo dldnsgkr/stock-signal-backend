@@ -26,6 +26,7 @@ REASONS = {
 MIN_TURNOVER = {"KR": 1e9, "US": 5e6}      # 최근 20거래일 평균 거래대금(원, 달러)
 MIN_SESSIONS = 20                          # 첫 거래일부터 이만큼 지나야 대상
 YEAR = 252
+NEW_SESSIONS = 245                         # 첫 거래일부터 이만큼이 안 됐으면 '상장 1년 미만'
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
 HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
@@ -252,7 +253,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         ["NOT_COMMON", "NO_DATA", "HALTED", "TOO_NEW", "LOW_TURNOVER"], "OK").tolist()
 
     with np.errstate(all="ignore"):
-        volatility = np.log1p(np.maximum(p.ret[t - 19:t + 1], -.999)).std(0, ddof=1)
+        volatility = np.where(age >= MIN_SESSIONS, np.log1p(np.maximum(p.ret[t - 19:t + 1], -.999)).std(0, ddof=1), np.nan)
         ret20 = np.where(age >= MIN_SESSIONS, p.adj[t] / p.adj[t - 20] - 1, np.nan)
         from_high = np.where(age >= YEAR - 1, p.adj[t] / p.adj[t - YEAR + 1:t + 1].max(0) - 1, np.nan)
         change = p.close[t] / p.close[t - 1] - 1
@@ -260,13 +261,12 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     vol_rank = rank(volatility)
     grade = np.where(eligible, np.minimum((np.nan_to_num(vol_rank) * 5 - 1e-9).astype(int), 4) + 1, 0)
     everyone = np.ones(N, bool)
-    hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < 245}
+    hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < NEW_SESSIONS}
     known = dict.fromkeys(hit, everyone)
 
-    net_income, equity, total_equity, assets, period_end = (blank.copy() for _ in range(5))
+    net_income, equity, total_equity, assets, period_end, growth, trend, volume_ratio = (blank.copy() for _ in range(8))
     two_years = np.zeros(N, bool)
     if kr:
-        growth = blank.copy()
         year_ago = max(int(np.searchsorted(p.days, p.days[t] - 365, "right")) - 1, 0)
         for j, symbol in enumerate(p.symbols):
             rows = (fins or {}).get(symbol[:6])
@@ -287,8 +287,8 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         with np.errstate(all="ignore"):
             trend = np.where(age >= YEAR, p.adj[t - 21] / p.adj[t - YEAR] - 1, np.nan)
             recent, usual = p.volume[t - 4:t + 1].mean(0), p.volume[t - 64:t - 4].mean(0)
-            burst = np.where(usual > 0, recent / usual >= 3, False)
-        hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": burst}
+            volume_ratio = np.where((age >= 65) & (usual > 0), recent / usual, np.nan)
+        hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": volume_ratio >= 3}
         known |= {"DOWNTREND": ~np.isnan(trend), "VOLUME": age >= 65}
 
     hold, notes = _inspect(p, common, eligible, listing, status, usual_count)
@@ -301,7 +301,8 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         unknown=[[c for c in codes if not known[c][j]] if out[j] else [] for j in range(N)],
         loss_two_years=two_years & np.array(out),
         facts={"close": p.close[t], "change_pct": np.where(age >= 1, change, np.nan), "turnover20": turnover20,
-               "ret20": ret20, "from_high": from_high, "market_cap": shares * p.close[t],
+               "ret20": ret20, "from_high": from_high, "vol20": volatility, "ret_year": trend, "volume_ratio": volume_ratio,
+               "share_growth": growth, "listed_on": np.where(age < NEW_SESSIONS, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
                "equity": equity, "total_equity": total_equity, "net_income_ttm": net_income,
                "assets": assets, "fin_period_end": period_end},
         hold=hold, notes=notes)

@@ -280,6 +280,23 @@ async def test_outcomes_scored_after_sixty_one_sessions(db):
 
 # ── 사실 ────────────────────────────────────────────────────
 @in_db
+async def test_numbers_behind_each_reason_are_saved(db):
+    """화면은 '거래 폭증 — 평소의 4.2배' 처럼 이유 옆에 수치를 보여 준다"""
+    get = "SELECT vol20, ret_year, volume_ratio, share_growth, listed_on FROM stock_facts WHERE stock_id = :i"
+    busy, young = stock("BUSY", closes=np.where(np.arange(len(DAYS)) < TODAY - 100, 100.0, 60.0), wobble=0), stock("YOUNG", wobble=0)
+    busy.volume[TODAY - 4:TODAY + 1] *= 4.2
+    young = young._replace(**{k: getattr(young, k)[TODAY - 99:] for k in ("days", "close", "adj", "volume")})
+    raws = [busy, young, *crowd("US")]
+    await add_stocks(db, "US", raws)
+    run_cache.reset("US")
+    run_cache.save_prices("US", 0, [r._replace(**{k: getattr(r, k)[r.days <= DAYS[TODAY]] for k in ("days", "close", "adj", "volume")}) for r in raws],
+                          {r.symbol: "EQUITY" for r in raws})
+    assert (await checkup_store.run(db, "US"))["status"] == "OK"
+    assert await one(db, get, i=1) == (0, Decimal("-0.4000"), Decimal("4.2000"), None, None)
+    assert await one(db, get, i=2) == (0, None, 1, None, as_date(TODAY - 99))
+
+
+@in_db
 async def test_us_market_cap_uses_saved_shares_and_later_splits(db):
     raws = [stock("SPLIT", wobble=0, splits=[(int(DAYS[TODAY - 20]), 3.0), (int(DAYS[TODAY - 5]), 2.0)]), *crowd("US")]
     await add_stocks(db, "US", raws)
@@ -379,9 +396,9 @@ async def test_stock_without_todays_price(db):
     run_cache.reset("US")
     run_cache.save_prices("US", 0, gone + cut(today, TODAY), {r.symbol: "EQUITY" for r in raws})
     assert (await checkup_store.run(db, "US"))["eligible"] == 12
-    get = "SELECT status, session_date, close IS NULL, change_pct IS NULL, turnover20 IS NULL FROM stock_facts WHERE stock_id = :i"
-    assert await one(db, get, i=1) == ("NO_DATA", as_date(TODAY - 7), False, True, True)
-    assert await one(db, get, i=2) == ("NO_DATA", as_date(TODAY - 9), False, False, False)   # 지난 사실을 그 날짜와 함께 남긴다
+    get = "SELECT status, session_date, close IS NULL, num_nulls(change_pct, turnover20, ret20, from_high, vol20, ret_year, volume_ratio) FROM stock_facts WHERE stock_id = :i"
+    assert await one(db, get, i=1) == ("NO_DATA", as_date(TODAY - 7), False, 7)
+    assert await one(db, get, i=2) == ("NO_DATA", as_date(TODAY - 9), False, 0)   # 지난 사실을 그 날짜와 함께 남긴다
 
 
 @in_db

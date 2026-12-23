@@ -45,7 +45,10 @@ CREATE INDEX "stock_checks_market_session_date_idx" ON "stock_checks"("market", 
 
 -- 종목마다 최신 한 행. session_date 는 이 가격의 날짜다 — 오늘 시세가 없는 종목은 마지막으로 거래된 날이 남는다.
 -- status: OK LOW_TURNOVER TOO_NEW HALTED NOT_COMMON PRICE_CHECK NO_DATA (등급을 매기지 않은 까닭)
--- 비율은 0.0421 꼴이다. debt_ratio 는 한국이 부채총계 ÷ 자본총계, 미국이 이자 내는 빚 ÷ 자기자본이라 서로 견주지 않는다.
+-- 비율은 0.0421 꼴이다. 이유마다 화면에 붙이는 수치: vol20 최근 20거래일 일별 로그수익률의 표준편차, ret20 20거래일 수익률,
+-- from_high 1년 최고가 대비, ret_year 최근 한 달을 뺀 1년 수익률(미국), volume_ratio 최근 5일 거래량 ÷ 그 전 60일 평균(미국),
+-- share_growth 1년 전 대비 주식 수 배수(한국, 분할 몫 제외), listed_on 첫 거래일(상장 1년 미만일 때만).
+-- debt_ratio 는 한국이 부채총계 ÷ 자본총계, 미국이 이자 내는 빚 ÷ 자기자본이라 서로 견주지 않는다.
 -- fin_period_end 는 한국이 마지막 보고서의 분기 끝, 미국이 야후에서 받은 달의 1일이다.
 -- fin_currency 는 미국 종목의 재무 통화(야후). USD 가 아니면 net_income_ttm 과 pbr 을 달러로 읽으면 안 된다.
 CREATE TABLE "stock_facts" (
@@ -57,6 +60,11 @@ CREATE TABLE "stock_facts" (
     "turnover20"     DECIMAL(22,2),
     "ret20"          DECIMAL(12,4),
     "from_high"      DECIMAL(12,4),
+    "vol20"          DECIMAL(12,4),
+    "ret_year"       DECIMAL(12,4),
+    "volume_ratio"   DECIMAL(12,4),
+    "share_growth"   DECIMAL(12,4),
+    "listed_on"      DATE,
     "shares"         DECIMAL(22,2),
     "shares_date"    DATE,
     "market_cap"     DECIMAL(22,2),

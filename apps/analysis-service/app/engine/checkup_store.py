@@ -33,12 +33,15 @@ CHECK_COLUMNS = {
 }
 FACT_COLUMNS = {
     "stock_id": "int", "session_date": "date", "status": "text", "close": "numeric", "change_pct": "numeric",
-    "turnover20": "numeric", "ret20": "numeric", "from_high": "numeric", "shares": "numeric", "shares_date": "date",
+    "turnover20": "numeric", "ret20": "numeric", "from_high": "numeric", "vol20": "numeric", "ret_year": "numeric",
+    "volume_ratio": "numeric", "share_growth": "numeric", "listed_on": "date", "shares": "numeric", "shares_date": "date",
     "market_cap": "numeric", "equity": "numeric", "net_income_ttm": "numeric", "debt_ratio": "numeric",
     "pbr": "numeric", "per": "numeric", "fin_period_end": "date",
 }
+TODAY_ONLY = ("change_pct", "turnover20", "ret20", "from_high", "vol20", "ret_year", "volume_ratio")   # 오늘 시세가 있어야 뜻이 있는 값
 # 칸에 들어가는 가장 큰 값. 넘치는 값 하나가 그날 전체를 멈추지 않게 비워 둔다
-LIMITS = dict.fromkeys(("change_pct", "ret20", "from_high", "debt_ratio", "pbr", "per"), 1e8) | {"close": 1e14, "min_ret_60": 1e5, "ret_60": 1e5}
+LIMITS = dict.fromkeys(("change_pct", "ret20", "from_high", "vol20", "ret_year", "volume_ratio", "share_growth", "debt_ratio", "pbr", "per"), 1e8) \
+    | {"close": 1e14, "min_ret_60": 1e5, "ret_60": 1e5}
 
 
 async def run(db: AsyncSession, market: str) -> dict:
@@ -200,12 +203,13 @@ async def _save_facts(db, market: str, session: date, panel: Panel, result: Resu
         del status_only[stock.id]
         f = {k: _number(v[j]) for k, v in result.facts.items()}
         if not panel.present[-1, j]:                # 오늘 시세가 없다 — 마지막으로 거래된 날의 종가만 남긴다
-            f |= dict.fromkeys(("change_pct", "turnover20", "ret20", "from_high"))
+            f |= dict.fromkeys(TODAY_ONLY)
         listed = (listing or {}).get(stock.symbol)
         facts.append({
             "stock_id": stock.id, "status": result.status[j],
             "session_date": _date(panel.days[np.where(panel.present[:, j])[0][-1]]),
-            **{k: f[k] for k in ("close", "change_pct", "turnover20", "ret20", "from_high", "market_cap")},
+            **{k: f[k] for k in ("close", *TODAY_ONLY, "share_growth", "market_cap")},
+            "listed_on": None if f["listed_on"] is None else _date(f["listed_on"]),
             "shares": listed.shares if listed and listed.shares > 0 else None, "shares_date": session,
             **(_kr_ratios(f) if market == "KR" else _us_ratios(us.get(stock.id))),
         })

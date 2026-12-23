@@ -27,7 +27,7 @@ from app.engine.checkup import (  # noqa: E402
 SESSION = date(2026, 12, 21)
 SKIPPED_BY_TEST = 30          # 시험 코드는 시세가 30일치 미만인 종목을 아예 뺐다. 순위가 밀리지 않게 여기서도 뺀다
 UTC_OFFSET = {"KR": 32400, "US": -18000}
-FACTS = {"turnover20": "turnover20", "ret20": "ret20", "from_high": "from_high", "close": "close",
+FACTS = {"vol20": "vol20", "turnover20": "turnover20", "ret20": "ret20", "from_high": "from_high", "close": "close",
          "mcap": "market_cap", "equity": "equity", "net_income_ttm": "net_income_ttm"}
 
 

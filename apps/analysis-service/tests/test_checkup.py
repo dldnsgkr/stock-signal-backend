@@ -171,6 +171,31 @@ def test_volume_boundary(times, hit):
     assert ("VOLUME" in r.reasons[j]) is hit
 
 
+# 화면은 이유마다 그 수치를 한 줄로 보여 준다
+def test_numbers_behind_the_price_items():
+    v = np.full(N, 1e8); v[-5:] = 4.2e8
+    c = np.full(N, 100.0); c[-22:-2] = 60.0; c[-2:] = 61.0         # 21거래일 전에는 60, 그 뒤에 조금 오름
+    r, j = check("US", raw("DOWN", closes=c, volume=v))
+    assert r.facts["ret_year"][j] == pytest.approx(-0.4)
+    assert r.facts["volume_ratio"][j] == pytest.approx(4.2)
+    r, j = check("KR", raw("000010.KS", wobble=0.03))
+    assert r.facts["vol20"][j] == pytest.approx(np.log(1.03) * np.sqrt(20 / 19))
+    assert np.isnan(r.facts["ret_year"][j]) and np.isnan(r.facts["volume_ratio"][j])      # 한국에서는 쓰지 않는 항목이다
+
+
+@pytest.mark.parametrize("n,known", [(20, (False, False, False)), (21, (True, False, False)), (65, (True, False, False)),
+                                     (66, (True, True, False)), (252, (True, True, False)), (253, (True, True, True))])
+def test_numbers_wait_for_enough_history(n, known):
+    r, j = check("US", raw("YOUNG", n=n))
+    assert tuple(not np.isnan(r.facts[k][j]) for k in ("vol20", "volume_ratio", "ret_year")) == known
+
+
+@pytest.mark.parametrize("n,known", [(10, True), (245, True), (246, False)])
+def test_first_day_is_told_only_for_new_stocks(n, known):          # 그보다 오래된 종목은 우리가 받는 기간의 첫날일 뿐이다
+    r, j = check("KR", raw("000010.KS", n=n))
+    assert (r.facts["listed_on"][j] == DAYS[-n]) if known else np.isnan(r.facts["listed_on"][j])
+
+
 def test_downtrend_unknown_when_short_history():
     r, j = check("US", raw("YOUNG", n=252))
     assert "DOWNTREND" in r.unknown[j] and "DOWNTREND" not in r.reasons[j]
@@ -242,6 +267,7 @@ def test_report_not_yet_available_is_ignored():
 def test_dilution_boundary(now, hit):
     r, j = kr([fin(-455, capital=100), fin(-90, capital=now)])
     assert ("DILUTION" in r.reasons[j]) is hit
+    assert r.facts["share_growth"][j] == pytest.approx(now / 100)
 
 
 def test_split_does_not_count_as_dilution():
@@ -275,7 +301,7 @@ def test_flat_capital_before_our_split_history_is_still_known():
 
 def test_one_quarter_of_capital_is_unknown():
     r, j = kr([fin(-90)])
-    assert "DILUTION" in r.unknown[j]
+    assert "DILUTION" in r.unknown[j] and np.isnan(r.facts["share_growth"][j])
 
 
 # ── 자료가 이상한 날 ────────────────────────────────────────
