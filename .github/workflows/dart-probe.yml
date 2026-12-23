@@ -1,0 +1,51 @@
+# 임시: GitHub 러너에서 DART 재무정보 일괄 파일이 받아지는지 한 번 확인한다. 확인하면 지운다.
+name: dart-probe
+on:
+  push:
+    branches: [feat/stock-checkup]
+    paths: ['.github/workflows/dart-probe.yml']
+permissions: {}
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: curl
+        run: |
+          B=https://opendart.fss.or.kr; M=$B/disclosureinfo/fnltt/dwld/main.do
+          curl -sS -m 60 -c jar -A 'Mozilla/5.0' -o list.html -w '목록 HTTP %{http_code} · %{size_download}바이트 · %{time_total}초\n' "$M" || echo "목록 실패 종료코드 $?"
+          grep -oE '20[0-9]{2}_[1-4]Q_(BS|PL)_[0-9]+\.zip' list.html | sort -u > names.txt || true
+          echo "파일 이름 $(wc -l < names.txt)개 · 마지막 $(tail -1 names.txt)"
+          F=$(tail -1 names.txt); [ -n "$F" ] || exit 0
+          curl -sS -m 180 -b jar -A 'Mozilla/5.0' -e "$M" -o f.zip -w '파일 HTTP %{http_code} · %{size_download}바이트 · %{time_total}초\n' "$B/cmm/downloadFnlttZip.do?fl_nm=$F" || echo "파일 실패 종료코드 $?"
+          unzip -tq f.zip || head -c 300 f.zip
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip -q install httpx==0.28.1
+      - name: httpx (수집기가 쓸 방식)
+        if: always()
+        run: |
+          python - <<'PY'
+          import io, re, time, zipfile, httpx
+          base = "https://opendart.fss.or.kr"; page = base + "/disclosureinfo/fnltt/dwld/main.do"
+          for agent in ("Mozilla/5.0", None):
+              t = time.time()
+              try:
+                  with httpx.Client(timeout=120, follow_redirects=True, headers={"User-Agent": agent} if agent else {}) as c:
+                      r = c.get(page)
+                      names = sorted(set(re.findall(r"20\d\d_[1-4]Q_(?:BS|PL)_\d+\.zip", r.text)))
+                      print("이름표", agent or "기본값", "| 목록", r.status_code, "| 파일 이름", len(names), "개")
+                      if not names:
+                          print(r.text[:200].replace("\n", " ")); continue
+                      for name in names[-2:]:
+                          f = c.get(base + "/cmm/downloadFnlttZip.do", params={"fl_nm": name}, headers={"Referer": page})
+                          try:
+                              z = zipfile.ZipFile(io.BytesIO(f.content)); state = "정상" if z.testzip() is None else "깨짐"; n = len(z.namelist())
+                          except zipfile.BadZipFile:
+                              state, n = "압축 아님 " + repr(f.content[:80]), 0
+                          print("  ", name, f.status_code, len(f.content), "바이트", state, n, "개", f"{time.time() - t:.1f}초")
+                          time.sleep(1)
+              except httpx.HTTPError as e:
+                  print("이름표", agent or "기본값", "실패", type(e).__name__, e, f"{time.time() - t:.1f}초")
+          PY
