@@ -43,11 +43,11 @@ def crowd(n=12, suffix="0.KS", **kw):
     return [raw(f"1{i:04d}{suffix}", wobble=0.010 + i * 0.0005, **kw) for i in range(n)]
 
 
-def run(market, raws, listing=None, fins=None, shares=1e6, common=None):
+def run(market, raws, listing=None, fins=None, shares=1e6, common=None, usual=None):
     panel = build_panel(market, raws)
     n = len(panel.symbols)
     return panel, evaluate(panel, np.ones(n, bool) if common is None else common,
-                           np.full(n, float(shares)), listing, fins)
+                           np.full(n, float(shares)), listing, fins, usual)
 
 
 def check(market, stock, **kw):
@@ -305,6 +305,24 @@ def test_hold_when_prices_repeat(same, held):
 def test_hold_when_rows_missing(missing, held):
     raws = [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4, skip=(N - 1,) if i < missing else ()) for i in range(100)]
     _, r = run("KR", raws)
+    assert bool(r.hold) is held
+
+
+@pytest.mark.parametrize("silent,held", [(3, True), (2, False)])
+def test_hold_when_many_stocks_lost_volume(silent, held):
+    """시장 거래대금은 멀쩡한데 일부 종목의 거래량만 0 으로 온 날 (2017-09-04 에 43%).
+    그대로 내보내면 멀쩡한 종목이 '거래 정지' 로 보인다"""
+    raws = [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4) for i in range(100)]
+    for s in raws[:silent]:
+        s.volume[-1] = 0
+    _, r = run("KR", raws)
+    assert bool(r.hold) is held
+
+
+@pytest.mark.parametrize("usual,held", [(143, True), (142, False), (None, False)])
+def test_hold_when_far_fewer_stocks_than_usual(usual, held):
+    """종목 목록이나 가격 묶음이 통째로 빠졌거나 거래량이 몇십 분의 일로 온 날"""
+    _, r = run("KR", [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4) for i in range(100)], usual=usual)
     assert bool(r.hold) is held
 
 

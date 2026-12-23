@@ -33,6 +33,8 @@ HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만�
 LOST_VOLUME = {"KR": 0.5, "US": 0.25}      # 시장 거래대금이 직전 20거래일 중앙값의 이 비율 미만
 MAX_REPEATED = 0.20                        # 종가가 전날과 똑같은 대상 종목 비율
 MAX_MISSING = 0.05                         # 직전 거래일에 있던 시세가 기준일에 없는 비율
+MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
+MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 거래소 목록과 등락률이 3%p 넘게 다른 대상 종목 비율
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
@@ -232,8 +234,9 @@ def _share_growth(fins: list[Fin], splits, day: int, day_before: int) -> float |
 
 # ── 점검 ────────────────────────────────────────────────────
 def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
-             listing: dict[str, Listed] | None, fins: dict[str, list[Fin]] | None) -> Result:
-    """마지막 거래일의 점검 결과. common·shares 는 panel.symbols 순서"""
+             listing: dict[str, Listed] | None, fins: dict[str, list[Fin]] | None,
+             usual_count: float | None = None) -> Result:
+    """마지막 거래일의 점검 결과. common·shares 는 panel.symbols 순서. usual_count 는 최근 정상이던 날의 대상 종목 수"""
     p, kr = panel, panel.market == "KR"
     T, N = p.adj.shape
     t = T - 1
@@ -289,7 +292,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         hit |= {"DOWNTREND": rank(trend) <= .2, "VOLUME": burst}
         known |= {"DOWNTREND": ~np.isnan(trend), "VOLUME": age >= 65}
 
-    hold, notes = _inspect(p, eligible, change, listing, status)
+    hold, notes = _inspect(p, common, eligible, change, listing, status, usual_count)
     codes = REASONS[p.market]
     out = [s == "OK" for s in status]
     return Result(
@@ -305,8 +308,8 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         hold=hold, notes=notes)
 
 
-def _inspect(p: Panel, eligible: np.ndarray, change: np.ndarray, listing: dict[str, Listed] | None,
-             status: list[str]) -> tuple[list[str], list[str]]:
+def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray, change: np.ndarray,
+             listing: dict[str, Listed] | None, status: list[str], usual_count: float | None) -> tuple[list[str], list[str]]:
     """그날 자료를 믿을 수 있는가 (spec 7.3). 한 종목만 어긋나면 status 를 PRICE_CHECK 로 바꾼다"""
     hold, notes = [], []
     t, count = len(p.days) - 1, max(int(eligible.sum()), 1)
@@ -319,6 +322,14 @@ def _inspect(p: Panel, eligible: np.ndarray, change: np.ndarray, listing: dict[s
     missing = float((before & ~p.present[t]).sum() / max(before.sum(), 1))
     if missing > MAX_MISSING:
         hold.append(f"오늘 시세를 못 받은 종목 {missing:.0%}")
+    # 일부 종목의 거래량만 0 으로 온 날. 그대로 내보내면 멀쩡한 종목이 '거래 정지' 로 보인다
+    r = int(np.where(~p.lost[:t])[0][-1])
+    traded = common & (p.volume[r] > 0) & (p.turnover[max(r - 19, 0):r + 1].mean(0) >= MIN_TURNOVER[p.market])
+    silent = float((traded & p.present[t] & (p.volume[t] == 0)).sum() / max(traded.sum(), 1))
+    if silent > MAX_SILENT:
+        hold.append(f"오늘 거래량이 비어 있는 종목 {silent:.0%}")
+    if usual_count and eligible.sum() < MIN_OF_USUAL * usual_count:
+        hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {usual_count:,.0f}개)")
     if p.market != "KR":
         return hold, notes
     rows = [(listing or {}).get(s) for s in p.symbols]
