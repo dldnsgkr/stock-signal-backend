@@ -251,6 +251,14 @@ def _liquid(p: Panel, common: np.ndarray) -> np.ndarray:
     return common & p.present[t] & (p.volume[t] > 0) & (t - p.first >= MIN_SESSIONS) & (_turnover20(p) >= MIN_TURNOVER[p.market])
 
 
+def _still_halted(p: Panel) -> np.ndarray:
+    """오늘 행은 없지만 마지막으로 온 행(닷새 안)에도 거래가 없던 종목. 못 받은 것이 아니다 —
+    야후는 거래가 없던 종목의 행을 그날 저녁에는 주지 않고 이튿날 아침에야 거래량 0 으로 준다(2026-12-22 실측: 117종목 중 111종목)"""
+    t = len(p.days) - 1
+    last = t - np.argmax(p.present[::-1], 0)
+    return ~p.present[t] & (last >= t - 5) & (p.volume[last, np.arange(len(p.symbols))] == 0)
+
+
 def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
              listing: dict[str, Listed] | None, fins: dict[str, list[Fin]] | None,
              before: Before = Before()) -> Result:
@@ -267,7 +275,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     has_shares = (shares > 0) if kr else np.ones(N, bool)   # 미국은 주식 수를 점검에 쓰지 않는다
     eligible = _liquid(p, common) & has_shares
     status = np.select(
-        [~common, ~p.present[t] | ~has_shares, ~trading, age < MIN_SESSIONS, ~eligible],
+        [~common, ~(p.present[t] | _still_halted(p)) | ~has_shares, ~trading, age < MIN_SESSIONS, ~eligible],
         ["NOT_COMMON", "NO_DATA", "HALTED", "TOO_NEW", "LOW_TURNOVER"], "OK").tolist()
 
     with np.errstate(all="ignore"):
@@ -352,7 +360,7 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
     if repeated > MAX_REPEATED:
         hold.append(f"종가가 전날과 똑같은 종목 {repeated:.0%}")
     # 요청이 실패한 종목은 받은 자료에 아예 없다 — 우리 안에서 세지 않고 지난번에 있던 종목과 견준다
-    here = {s for s, ok in zip(p.symbols, p.present[t]) if ok}
+    here = {s for s, ok in zip(p.symbols, p.present[t] | _still_halted(p)) if ok}
     missing = sum(s not in here for s in before.priced) / max(len(before.priced), 1)
     if missing > MAX_MISSING:
         hold.append(f"오늘 시세를 못 받은 종목 {missing:.0%}")

@@ -140,6 +140,18 @@ def test_missing_row_today_is_no_data_not_halted():   # 우리가 못 받은 것
     assert r.status[j] == "NO_DATA"
 
 
+def halted(symbol, missing):
+    """열흘째 거래가 없고, 마지막 missing 거래일은 행도 안 온 종목"""
+    return raw(symbol, volume=np.where(np.arange(N) < N - 10, 1e8, 0), skip=range(N - missing, N))
+
+
+@pytest.mark.parametrize("missing,status", [(0, "HALTED"), (1, "HALTED"), (5, "HALTED"), (6, "NO_DATA")])
+def test_halted_stock_without_todays_row_is_still_halted(missing, status):
+    """야후는 거래가 없던 종목의 오늘 행을 저녁에는 주지 않는다. 이튿날 아침에야 거래량 0 으로 온다"""
+    r, j = check("KR", halted("000010.KS", missing))
+    assert r.status[j] == status
+
+
 def test_listed_twenty_sessions_is_eligible():
     r, j = check("KR", raw("000010.KS", n=21))   # 첫 거래일 + 20거래일
     assert r.status[j] == "OK" and "NEW" in r.reasons[j]
@@ -368,6 +380,12 @@ def test_hold_when_prices_did_not_arrive(missing, held, arrived):
     raws = [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4, skip=(N - 1,) if i < missing else ()) for i in range(100)]
     _, r = run("KR", raws if arrived == "어제까지만" else raws[missing:], before=Before(priced=[s.symbol for s in raws]))
     assert any("못 받은" in h for h in r.hold) is held
+
+
+def test_halted_stocks_are_not_counted_as_missing():
+    raws = [halted(f"1{i:04d}0.KS", 1) if i < 20 else raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4) for i in range(100)]
+    _, r = run("KR", raws, before=Before(priced=[s.symbol for s in raws]))
+    assert not r.hold
 
 
 @pytest.mark.parametrize("silent,held", [(3, True), (2, False)])
