@@ -48,6 +48,12 @@ const PRICE_MAX_STOCKS = Infinity;  // 주가: 빠르므로 전체
 
 const CHECKUP_TIMEOUT_MS = 300_000; // 종목 점검: 보통 30초 안
 
+// 야후가 요청이 많다고 시세를 거절하면 쉬었다가 거절당한 종목부터 다시 받는다.
+// 2026-12-24 밤 미국 실행은 5,682번째 종목부터 거절당했는데, 쉬지 않고 이어 가다 남은 2,067종목을 32초 만에 모두 잃었다.
+// 거절이 언제 풀리는지는 알려져 있지 않다 — 쉴 때마다 기록을 남기고, 실행이 끝없이 길어지지 않게 한도를 둔다.
+const REFUSED_PAUSE_MS = 60_000;
+const REFUSED_MAX_PAUSES = 20;
+
 async function safeProgress(job: Job, pct: number) {
   try { await job.progress(pct); } catch { /* job key expired, ignore */ }
 }
@@ -71,14 +77,24 @@ export class WorkerProcessor {
     this.logger.log(`Total active stocks for ${market}: ${total} (cap: ${cap})`);
     let offset = 0;
     let totalCollected = 0;
+    let pauses = 0;
     try {
       while (offset < cap) {
         await safeProgress(job, Math.round((offset / cap) * 100));
         const data = await callAnalysis(`${analysisUrl}/collect/prices`, { market, offset, limit: PRICE_BATCH });
         totalCollected += data.collected ?? 0;
         this.logger.log(`Price batch offset=${offset}: ${JSON.stringify(data)}`);
-        offset += PRICE_BATCH;
         if ((data.total_in_batch ?? 0) === 0) break;
+        const refusedAt: number | null = data.refused_at ?? null;
+        if (refusedAt !== null && pauses < REFUSED_MAX_PAUSES) {
+          pauses++;
+          offset = refusedAt;
+          this.logger.warn(`야후가 거절함 — ${REFUSED_PAUSE_MS / 60_000}분 쉬고 ${offset}번째 종목부터 다시 받음 (${pauses}/${REFUSED_MAX_PAUSES})`);
+          await new Promise((r) => setTimeout(r, REFUSED_PAUSE_MS));
+          continue;
+        }
+        offset += PRICE_BATCH;
+        if (refusedAt !== null) this.logger.warn(`야후가 계속 거절함 — ${refusedAt}번째부터 ${offset - 1}번째 종목까지 건너뜀`);
       }
     } catch (err) {
       throwForRetryPolicy(err, `collect-prices/${market} offset=${offset}`);
@@ -142,6 +158,10 @@ export class FinancialProcessor {
         this.logger.log(`Financial batch ${processed}/${cap}: ${JSON.stringify(data)}`);
         processed += FINANCIAL_BATCH;
         if ((data.total_in_batch ?? 0) === 0) break;
+        if (data.refused) {
+          this.logger.warn(`야후가 거절함 — 남은 재무는 다음 실행에서 받음 (${market})`);
+          break;
+        }
         // 이번 달 전수를 한 바퀴 돌았다 — 더 돌면 같은 종목을 다시 받는다
         if ((data.pending ?? 0) === 0) {
           this.logger.log(`Financials: 이번 달 전수 완료 (${market})`);

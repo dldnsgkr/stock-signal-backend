@@ -1,6 +1,7 @@
 import logging
 from datetime import datetime, date, timedelta
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, case, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -86,12 +87,13 @@ async def collect_financials(
     quarters_saved = 0
     skipped = 0
     errors = 0
+    refused = False    # 야후가 요청이 많다고 거절했다
 
     for stock in stocks:
         # ⚠️ 결과와 무관하게 **먼저** 찍는다. 아래에서 skip/에러로 빠져나가도 이 종목은
         # '이번 달 확인함' 이 되어 다음 배치에서 뒤로 밀린다. 이걸 성공 경로에만 두면
         # 데이터 없는 종목이 큐 앞에 영원히 남아 런 전체를 낭비한다(v3.15.6 회귀).
-        stock.updated_at = now_ts
+        tried_at, stock.updated_at = stock.updated_at, now_ts
 
         try:
             ticker = yf.Ticker(stock.symbol)
@@ -197,6 +199,12 @@ async def collect_financials(
             collected += 1
             logger.info(f"{stock.symbol}: ROE={roe}, PER={per}, PBR={pbr}")
 
+        except YFRateLimitError:
+            # 거절은 그 종목 탓이 아니다. '확인함' 을 되돌리지 않으면 다음 달까지 건너뛴다.
+            # 받은 것은 저장하고 멈춘다 — 남은 종목은 다음 실행이 이어 받는다.
+            stock.updated_at = tried_at
+            refused = True
+            break
         except Exception as e:
             logger.error(f"Error collecting financials for {stock.symbol}: {e}")
             # ⚠️ 이 rollback 은 **배치 전체**의 미커밋 변경을 되돌린다(기존 동작).
@@ -213,7 +221,7 @@ async def collect_financials(
     logger.info(f"Financial batch [offset={offset} limit={limit}]: {collected} collected, {skipped} skipped, {errors} errors")
     return {"collected": collected, "skipped": skipped, "errors": errors,
             "quarters_saved": quarters_saved, "total_in_batch": len(stocks),
-            "pending": pending}
+            "pending": pending, "refused": refused}
 
 
 async def _upsert_estimates(db: AsyncSession, stock_id: int, info: dict) -> None:
