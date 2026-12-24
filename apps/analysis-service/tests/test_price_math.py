@@ -69,6 +69,12 @@ def test_db_rows_skip_days_with_a_missing_price():
     assert [r["date"].day for r in db_rows(7, bars(open=[10.0, 0, 12, 13], close=[10.0, 0, 12, 13], adj=[5.0, 0, 12, 13]), keep_from=date(2026, 12, 1))] == [14, 16, 17]
 
 
+def test_db_rows_skip_a_price_the_table_would_store_as_zero():
+    """price_daily 는 소수 넷째 자리까지다. 2026-12-24 에 0.0000 으로 저장된 한 종목이 미국 실행을 통째로 멈췄다"""
+    b = bars(adj=[0.0001, 0.00005, 0.00004, 0.0002])
+    assert [r["date"].day for r in db_rows(7, b, keep_from=date(2026, 12, 1))] == [14, 15, 17]
+
+
 def test_db_rows_use_plain_python_types():
     row = db_rows(7, bars(), keep_from=date(2026, 12, 1))[0]
     assert type(row["open"]) is float and type(row["volume"]) is int and type(row["date"]) is date

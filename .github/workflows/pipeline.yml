@@ -187,3 +187,4 @@ jobs:
         run: |
           echo "===== worker 마지막 120줄 ====="; tail -120 /tmp/worker.log || true
           echo "===== analysis 마지막 300줄 ====="; tail -300 /tmp/analysis.log || true
+          echo "===== 종목 목록 ====="; grep -aE "SEC EDGAR|SEC_CONTACT|동기화 완료" /tmp/analysis.log || true
