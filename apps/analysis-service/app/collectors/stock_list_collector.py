@@ -194,4 +194,4 @@ async def _upsert_stocks(db: AsyncSession, market: Market, stocks: dict, market_
         return {"added": 0, "updated": updated, "errors": errors + 1}
 
     logger.info(f"{market_code} 동기화 완료: 추가 {added}개, 업데이트 {updated}개, 오류 {errors}개")
-    return {"added": added, "updated": updated, "errors": errors}
+    return {"listed": len(stocks), "added": added, "updated": updated, "errors": errors}

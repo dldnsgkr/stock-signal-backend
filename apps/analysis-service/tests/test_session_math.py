@@ -6,7 +6,7 @@
 """
 from datetime import date, datetime, timezone
 
-from app.collectors.session_math import first_unclosed_date
+from app.collectors.session_math import exchange_timezone, first_unclosed_date
 
 
 def utc(*args):
@@ -52,3 +52,7 @@ def test_us_after_dst_ends_uses_est():
 
 def test_unknown_market_does_not_filter():
     assert first_unclosed_date("JP", utc(2026, 10, 26, 0, 0)) is None
+
+
+def test_exchange_timezone():
+    assert [exchange_timezone(m) for m in ("US", "KR", "JP")] == ["America/New_York", "Asia/Seoul", None]

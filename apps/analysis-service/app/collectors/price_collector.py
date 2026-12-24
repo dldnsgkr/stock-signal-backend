@@ -2,11 +2,12 @@ import logging
 from datetime import datetime, timedelta
 import numpy as np
 import yfinance as yf
+from yfinance.exceptions import YFRateLimitError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from app.models.db_models import Stock, Market
 from app.collectors.price_math import db_rows, fill_last_close, raw_series
-from app.collectors.session_math import first_unclosed_date
+from app.collectors.session_math import exchange_timezone, first_unclosed_date
 from app.engine import run_cache
 from app.engine.checkup import HISTORY_DAYS
 
@@ -65,16 +66,21 @@ async def collect_prices(
     # 뒤쪽 종목만 다음 날짜 봉을 받아 데이터 계약이 끊긴다(session_math 참조).
     # 배치 시작 시 한 번만 잡는다 — 같은 배치 안에서 경계가 바뀌지 않게.
     unclosed_from = first_unclosed_date(market_code)
+    timezone = exchange_timezone(market_code)
 
     collected = 0
     skipped = 0
     errors = 0
     filled = 0        # 비어 온 마지막 종가를 채운 종목
+    refused_at = None  # 야후가 요청이 많다고 거절한 자리
     raws, kinds = [], {}
 
-    for stock in stocks:
+    for i, stock in enumerate(stocks):
         try:
             ticker = yf.Ticker(stock.symbol)
+            # 비워 두면 yfinance 가 시간대를 묻느라 종목마다 요청을 한 번 더 보낸다(파이프라인은 늘 새 컴퓨터라 기억해 둔 것이 없다).
+            # 2026-12-24 에 야후는 미국 실행의 요청 11,000여 번째에서 거절했다. 한 번씩이면 전체가 7,700여 번이다.
+            ticker._tz = timezone
             # 조정하지 않은 값으로 받는다 — 점검 계산에는 분할만 조정한 종가(거래대금)와
             # 모두 조정한 종가(수익률)가 둘 다 필요하다. DB 에 넣는 값은 전과 같다(db_rows).
             df = ticker.history(start=start_str, end=end_str, auto_adjust=False, actions=True)
@@ -122,6 +128,10 @@ async def collect_prices(
                 await db.commit()
                 collected += len(rows)
 
+        except YFRateLimitError:
+            # 더 두드리지 않고 어디서 멈췄는지 알린다. 워커가 쉬었다가 거기서부터 다시 부른다(worker.processor.ts)
+            refused_at = offset + i
+            break
         except Exception as e:
             logger.error(f"Error collecting prices for {stock.symbol}: {e}")
             await db.rollback()
@@ -133,4 +143,4 @@ async def collect_prices(
         logger.error(f"점검용 가격 저장 실패 [offset={offset}]: {e}")
 
     logger.info(f"Price batch [offset={offset} limit={limit}]: {collected} rows, {skipped} skipped, {errors} errors, {filled} filled")
-    return {"collected": collected, "skipped": skipped, "errors": errors, "filled": filled, "total_in_batch": len(stocks)}
+    return {"collected": collected, "skipped": skipped, "errors": errors, "filled": filled, "total_in_batch": len(stocks), "refused_at": refused_at}

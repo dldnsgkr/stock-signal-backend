@@ -22,6 +22,12 @@ EXCHANGE_CLOSE = {
 }
 
 
+def exchange_timezone(market_code: str) -> str | None:
+    """거래소 시간대 이름. 모르는 시장이면 None"""
+    exchange = EXCHANGE_CLOSE.get(market_code)
+    return exchange[0].key if exchange else None
+
+
 def first_unclosed_date(market_code: str, now: datetime | None = None) -> date | None:
     """이 날짜(포함) 이후의 봉은 아직 마감되지 않은 세션이다. 모르는 시장이면 None(거르지 않음).
 
