@@ -12,6 +12,8 @@ import numpy as np
 from app.engine.checkup import EPOCH, Listed, Raw
 
 Bars = Mapping[str, np.ndarray]
+# price_daily 는 소수 넷째 자리까지라 이보다 낮은 가격은 0 으로 저장된다. 그런 날은 넣지 않는다
+MIN_PRICE = 0.00005
 
 
 def fill_last_close(bars: Bars, price: float | None, traded_on: date | None) -> Bars:
@@ -31,7 +33,7 @@ def fill_last_close(bars: Bars, price: float | None, traded_on: date | None) -> 
 def db_rows(stock_id: int, bars: Bars, keep_from: date) -> list[dict]:
     """price_daily 행. 시가·고가·저가에 종가와 같은 조정 비율을 곱한다(yfinance auto_adjust=True 와 같은 값)"""
     prices = np.array([bars[k] for k in ("open", "high", "low", "close", "adj")], float)
-    keep = (bars["days"] >= (keep_from - EPOCH).days) & np.isfinite(prices).all(0) & (prices[3] > 0)
+    keep = (bars["days"] >= (keep_from - EPOCH).days) & np.isfinite(prices).all(0) & (prices[3] > 0) & (prices[4] >= MIN_PRICE)
     open_, high, low, close, adj = prices[:, keep]
     ratio = adj / close
     volume = np.nan_to_num(bars["volume"][keep].astype(float))

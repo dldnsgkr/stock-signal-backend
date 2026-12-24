@@ -502,18 +502,9 @@ export class PipelineProcessor {
       if (active > 0 && covered < Math.max(100, active * 0.5)) {
         problems.push(`가격 커버리지 부족 — 최신일 ${covered}/${active}종목`);
       }
-
-      // 3. 이상 가격 — 최신일에 0 이하 종가가 있으면 위반
-      const [bad] = await this.prisma.$queryRaw<CountRow[]>`
-        SELECT COUNT(*) AS n FROM price_daily p
-        JOIN stocks s ON s.id = p.stock_id
-        JOIN markets m ON m.id = s.market_id
-        WHERE m.code = ${market} AND p.date = ${priceMax.d} AND p.close <= 0
-      `;
-      if (Number(bad?.n ?? 0) > 0) problems.push(`0 이하 종가 ${Number(bad!.n)}건`);
     }
 
-    // 4. 벤치마크 지수 — **경고만.** EW_INDEX 는 성과 평가(알파) 전용이고 채점에는 안 쓰인다.
+    // 3. 벤치마크 지수 — **경고만.** EW_INDEX 는 성과 평가(알파) 전용이고 채점에는 안 쓰인다.
     // 평가 job 도 읽기 전에 price_daily 에서 다시 만든다. 중단 사유로 두면 평가가 며칠
     // 밀렸을 때 시그널까지 선다(2026-12-02 KR 이 '5일 미갱신' 으로 두 번 막혔다 —
     // 11-30 Neon 접속 장애 + evaluate cron 지연의 연쇄). 수급과 같은 원칙이다.
@@ -528,7 +519,7 @@ export class PipelineProcessor {
       warnings.push(`벤치마크(${benchmark}) ${Math.floor((Date.now() - bench.observedAt.getTime()) / dayMs)}일 미갱신`);
     }
 
-    // 5. KR 수급 신선도 — **경고만.** 수급은 점수 미반영(적재 전용·/flow 표시)이라
+    // 4. KR 수급 신선도 — **경고만.** 수급은 점수 미반영(적재 전용·/flow 표시)이라
     // 오래돼도 시그널 품질과 무관하다. 중단 사유로 두면 KRX 쪽 변경 하나가
     // 시그널 전체를 몇 주씩 세운다(2026-09-16~10-02 실제로 그랬다).
     if (market === 'KR') {
@@ -645,6 +636,8 @@ export class PipelineProcessor {
         market,
         detail: violations.join(' · '),
       });
+      // 이 검사는 시그널용이다. 점검은 자료를 스스로 살펴 보류하므로 함께 막지 않는다
+      await this.runCheckup(market);
       throw new Error(`[데이터 계약 위반] ${violations.join(' · ')}`);
     }
     if (warnings.length > 0) {
