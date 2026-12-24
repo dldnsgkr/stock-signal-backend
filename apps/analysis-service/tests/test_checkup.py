@@ -198,16 +198,23 @@ def test_half_boundary(last, hit):
     assert ("HALF" in r.reasons[j]) is hit
 
 
-def test_half_needs_252_sessions():
-    slide = np.linspace(100, 40, 251)
-    r, j = check("KR", raw("000010.KS", closes=slide))
-    assert "HALF" not in r.reasons[j] and "HALF" not in r.unknown[j]
+@pytest.mark.parametrize("n,known", [(251, False), (252, True)])
+def test_half_is_unknown_without_a_years_high(n, known):   # '해당 없음' 이라고 하면, 상장 뒤 80% 빠진 종목을 두고 반토막이 아니라고 말하게 된다
+    r, j = check("KR", raw("000010.KS", closes=np.linspace(100, 45, n)))
+    assert ("HALF" in r.reasons[j], "HALF" in r.unknown[j]) == (known, not known)
 
 
 @pytest.mark.parametrize("n,hit", [(245, True), (246, False)])
 def test_new_boundary(n, hit):   # 첫 거래일부터 센 거래일 수 = n - 1
     r, j = check("KR", raw("000010.KS", n=n))
     assert ("NEW" in r.reasons[j]) is hit
+
+
+@pytest.mark.parametrize("ago,cut", [(31, True), (30, False)])
+def test_listing_day_is_unknown_when_we_knew_the_stock_before_its_first_price(ago, cut):   # 야후가 지난 기록을 잃은 종목(2026-07-16: KB발해인프라, MSGS …)
+    r, j = check("KR", raw("000010.KS", n=100), before=Before(seen={"000010.KS": int(DAYS[-100]) - ago}))
+    assert ("NEW" in r.reasons[j], "NEW" in r.unknown[j]) == (not cut, cut)
+    assert np.isnan(r.facts["listed_on"][j]) == cut
 
 
 @pytest.mark.parametrize("times,hit", [(3.0, True), (2.99, False)])

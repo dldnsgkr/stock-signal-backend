@@ -12,7 +12,7 @@ check_v2 는 미국 가격 정리만 다르다 — 분할 기록이 있을 때�
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Collection, NamedTuple, Sequence
+from typing import Collection, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
@@ -28,6 +28,7 @@ MIN_TURNOVER = {"KR": 1e9, "US": 5e6}      # 최근 20거래일 평균 거래대
 MIN_SESSIONS = 20                          # 첫 거래일부터 이만큼 지나야 대상
 YEAR = 252
 NEW_SESSIONS = 245                         # 첫 거래일부터 이만큼이 안 됐으면 '상장 1년 미만'
+KNOWN_BEFORE_DAYS = 30                     # 이보다 앞서 알던 종목이면 첫 가격은 상장한 날이 아니다. 새로 상장한 종목은 29일 앞이 가장 일렀다
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
 HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
@@ -66,6 +67,7 @@ class Before(NamedTuple):
     priced: Collection[str] = ()       # 마지막으로 정상이던 날 시세가 있던 종목
     usual_count: float | None = None   # 최근 정상이던 날들의 대상 종목 수
     doubted: Collection[str] = ()      # 가격 확인 중이던 종목
+    seen: Mapping[str, int] = {}       # 우리 종목 목록에 처음 들어온 날(1970-01-01 부터의 일수)
 
 
 @dataclass
@@ -291,8 +293,10 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     vol_rank = rank(volatility)
     grade = np.where(eligible, np.minimum((np.nan_to_num(vol_rank) * 5 - 1e-9).astype(int), 4) + 1, 0)
     everyone = np.ones(N, bool)
+    # 야후가 지난 기록을 잃은 종목(2026-07-16 의 KB발해인프라, MSGS …)은 첫 가격이 상장한 날이 아니다
+    cut = p.days[p.first] - np.array([before.seen.get(s, np.inf) for s in p.symbols]) > KNOWN_BEFORE_DAYS
     hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < NEW_SESSIONS}
-    known = dict.fromkeys(hit, everyone)
+    known = dict.fromkeys(hit, everyone) | {"HALF": age >= YEAR - 1, "NEW": ~cut | (age >= NEW_SESSIONS)}
 
     net_income, equity, total_equity, assets, income_end, period_end, growth, trend, volume_ratio = (blank.copy() for _ in range(9))
     two_years = np.zeros(N, bool)
@@ -332,7 +336,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         loss_two_years=two_years & np.array(out),
         facts={"close": p.close[t], "change_pct": np.where(age >= 1, change, np.nan), "turnover20": turnover20,
                "ret20": ret20, "from_high": from_high, "vol20": volatility, "ret_year": trend, "volume_ratio": volume_ratio,
-               "share_growth": growth, "listed_on": np.where(age < NEW_SESSIONS, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
+               "share_growth": growth, "listed_on": np.where((age < NEW_SESSIONS) & ~cut, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
                "equity": equity, "total_equity": total_equity, "net_income_ttm": net_income,
                "assets": assets, "income_period_end": income_end, "fin_period_end": period_end},
         hold=hold, notes=notes)

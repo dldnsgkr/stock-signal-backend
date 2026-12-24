@@ -190,6 +190,19 @@ async def test_tells_when_the_last_trade_days_stop_coming(db):
         assert result["status"] == "OK" and any("체결일" in n for n in result["notes"]) is told
 
 
+@in_db
+async def test_a_stock_we_knew_before_its_first_price_is_not_called_new(db):
+    raws = crowd("US")
+    for i in (0, 1):
+        raws[i] = raws[i]._replace(**{k: getattr(raws[i], k)[TODAY - 99:TODAY + 1] for k in ("days", "close", "adj", "volume")})
+    await add_stocks(db, "US", raws)
+    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 1"), {"d": as_date(TODAY - 200)})
+    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 2"), {"d": as_date(TODAY - 99)})
+    await run(db, "US", raws)
+    got = await rows(db, "SELECT 'NEW' = ANY(c.reasons), 'NEW' = ANY(c.unknown), f.listed_on FROM stock_checks c JOIN stock_facts f USING (stock_id) WHERE stock_id < 3 ORDER BY stock_id")
+    assert got == [(False, True, None), (True, False, as_date(TODAY - 99))]
+
+
 # ── 새로 생긴 이유 ──────────────────────────────────────────
 @pytest.mark.parametrize("ago,new", [(21, ["HALF"]), (20, [])])
 def test_new_reasons_looks_back_twenty_sessions(ago, new, tmp_path, monkeypatch):

@@ -21,7 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.collectors.dart_math import derive, read_zip  # noqa: E402
 from app.engine.checkup import (  # noqa: E402
-    EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, RULE_VERSION, Listed, Raw, build_panel, evaluate, is_common,
+    EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, RULE_VERSION, YEAR, Listed, Raw, build_panel, evaluate, is_common,
 )
 
 SESSION = date(2026, 12, 21)
@@ -92,7 +92,7 @@ def main() -> int:
     lines += [f"{s}: 새 코드만 대상" for s in sorted(ours - theirs)]
     lines += [f"{s}: 시험 코드만 대상 (새 코드 {result.status[index[s]] if s in index else '시세 없음'})" for s in sorted(theirs - ours)]
     both = sorted(ours & theirs)
-    # 시험 코드는 아무리 묵은 자본금이라도 '늘지 않음' 으로 답했다. 새 코드는 '모름' 이다(해당 개수는 같다)
+    # 시험 코드가 '아님' 으로 답한 두 경우를 새 코드는 '모름' 으로 적는다(해당 개수는 같다): 묵은 자본금, 1년이 안 돼 고점을 모르는 종목
     oldest = SESSION - timedelta(days=FIN_MAX_AGE_DAYS)
     stale = {s for s in both if kr and max((f.period_end for f in fins.get(s[:6], []) if f.capital or f.capital_common),
                                            default=EPOCH) < oldest}
@@ -105,7 +105,8 @@ def main() -> int:
             lines.append(f"{s}: 등급 시험 {r['vol_grade']} / 새 코드 {result.vol_grade[j]}")
         for c in REASONS[market]:
             new = "" if c in result.unknown[j] else str(c in result.reasons[j])
-            if (c, r[c], new) == ("DILUTION", "False", "") and s in stale:
+            short = c == "HALF" and int(float(r["sessions_listed"])) < YEAR - 1
+            if (r[c], new) == ("False", "") and (short or c == "DILUTION" and s in stale):
                 old += 1
             elif r[c] != new:
                 item += 1
@@ -117,7 +118,7 @@ def main() -> int:
                 worst[column] = max(worst[column], (gap, s))
     print(f"{market} {EPOCH + timedelta(days=result.session)} · 시세 {len(panel.symbols)}종목 {len(panel.days)}거래일 · "
           f"대상 새 코드 {len(ours)} / 시험 {len(theirs)} · 등급 다름 {grade} · 항목 다름 {item}"
-          + (f" (묵은 자본금이라 '모름' 으로 바뀐 것 {old})" if old else ""))
+          + (f" ('아님' 이 '모름' 으로 바뀐 것 {old})" if old else ""))
     print("보류 사유", result.hold or "없음", "| 알릴 말", result.notes or "없음")
     print("값의 가장 큰 차이", {k: f"{g:.1e} {s}" for k, (g, s) in worst.items() if s})
     print("\n".join(lines[:60]) or "다른 종목 없음")

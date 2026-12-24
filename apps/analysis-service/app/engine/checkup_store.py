@@ -52,7 +52,7 @@ async def run(db: AsyncSession, market: str) -> dict:
     session = _date(max(panel.days[-1], panel.last_open))       # 시세가 오지 않은 거래일은 그날의 보류로 남긴다
 
     stocks = {r.symbol: r for r in await _rows(db, """
-        SELECT s.id, s.symbol, s.name, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
+        SELECT s.id, s.symbol, s.name, s.created_at, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
         JOIN markets m ON m.id = s.market_id LEFT JOIN stock_facts f ON f.stock_id = s.id
         WHERE m.code = :market AND s.is_active""", market=market)}
     panel_stocks = [stocks.get(symbol) for symbol in panel.symbols]
@@ -70,7 +70,8 @@ async def run(db: AsyncSession, market: str) -> dict:
     result = evaluate(panel, common, shares, listing, fins, Before(
         priced=[s.symbol for s in stocks.values() if s.session_date == last_ok] if last_ok else await _priced_on(db, market, _date(panel.days[-2])),
         usual_count=await _usual_count(db, market, session),
-        doubted=[s.symbol for s in stocks.values() if s.status == "PRICE_CHECK"]))
+        doubted=[s.symbol for s in stocks.values() if s.status == "PRICE_CHECK"],
+        seen={s.symbol: (s.created_at.date() - EPOCH).days for s in stocks.values()}))
     hold = list(result.hold)
     if last_ok and session < last_ok:
         hold.append(f"이미 점검한 {last_ok} 보다 앞선 시세만 있음")
