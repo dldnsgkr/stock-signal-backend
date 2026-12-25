@@ -586,10 +586,13 @@ export class PipelineProcessor {
   @Process({ name: 'run', concurrency: 2 })
   async handleRunPipeline(job: Job<{ market: string; currentStep?: string; skipIfSessionScored?: boolean }>) {
     const { market } = job.data;
+    // 지금 단계를 적는다. Bull 의 update 는 자료를 통째로 바꾸므로 받은 값도 함께 넣는다.
+    // 단계만 넣었더니 skipIfSessionScored 가 첫 단계에서 지워져 휴장일을 건너뛰지 못했다(2026-12-25 한국)
+    const step = (currentStep: string) => job.update({ ...job.data, currentStep }).catch(() => {});
     this.logger.log(`Pipeline starting for ${market}`);
 
     // Phase 1: 종목 목록 동기화
-    try { await job.update({ market, currentStep: 'stock-list' }); } catch {}
+    await step('stock-list');
     await safeProgress(job, 0);
     this.logger.log(`[Pipeline] Phase 1: stock list`);
     const slJob = await this.stockListQueue.add('collect', { market }, {
@@ -606,7 +609,7 @@ export class PipelineProcessor {
     await safeProgress(job, 15);
 
     // Phase 2: 주가 + 뉴스 + 재무 + 거시 병렬 수집
-    try { await job.update({ market, currentStep: 'data-collection' }); } catch {}
+    await step('data-collection');
     this.logger.log(`[Pipeline] Phase 2: parallel data collection`);
     const [pJob, nJob, fJob, mJob] = await Promise.all([
       this.pricesQueue.add('collect',     { market }, { attempts: 4, backoff: { type: 'exponential', delay: 10000 } }),
@@ -647,7 +650,7 @@ export class PipelineProcessor {
     await safeProgress(job, 80);
 
     // Phase 2.5: 데이터 계약 검증 — 위반 시 시그널 생성 전에 중단, 경고는 알리고 진행
-    try { await job.update({ market, currentStep: 'data-contract' }); } catch {}
+    await step('data-contract');
     const { violations, warnings } = await this.validateDataContract(market);
     if (violations.length > 0) {
       await this.alert.send({
@@ -698,12 +701,12 @@ export class PipelineProcessor {
     }
 
     // Phase 2.7: 종목 점검 (시그널을 대신할 새 계산 — 실패해도 시그널은 계속)
-    try { await job.update({ market, currentStep: 'checkup' }); } catch {}
+    await step('checkup');
     this.logger.log(`[Pipeline] Phase 2.7: checkup`);
     await this.runCheckup(market);
 
     // Phase 3: 추천 시그널 생성
-    try { await job.update({ market, currentStep: 'recommendations' }); } catch {}
+    await step('recommendations');
     this.logger.log(`[Pipeline] Phase 3: recommendations`);
     const rJob = await this.recsQueue.add('generate', { market }, {
       attempts: 3,
@@ -713,7 +716,7 @@ export class PipelineProcessor {
     await safeProgress(job, 95);
 
     // Phase 4: SELL 시그널 체크
-    try { await job.update({ market, currentStep: 'sell-check' }); } catch {}
+    await step('sell-check');
     this.logger.log(`[Pipeline] Phase 4: SELL signal check`);
     const sellJob = await this.sellSignalQueue.add('check', { market }, {
       attempts: 2,
