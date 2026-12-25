@@ -2,7 +2,7 @@
 점검 계산(app/engine/checkup.py)이 시험할 때의 계산과 같은 답을 내는지 본다.
 
 시험에 쓴 원자료를 2026-12-21 까지, 그 앞 600일치만 잘라(운영에서 받는 만큼) 새 코드에 넣고
-시험 코드가 남긴 결과(final/reference_*_20261221.csv)와 종목마다 비교한다.
+시험 코드가 남긴 결과(final/reference_*_20261221_<규칙>.csv)와 종목마다 비교한다.
 하나라도 다르면 화면의 '100개 중 몇 개' 가 거짓이 되므로 종료코드 1 로 끝난다.
 
   python scripts/checkup_parity.py --archive ~/stock-signal-archive/longterm-20261222 --market KR
@@ -21,7 +21,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.collectors.dart_math import derive, read_zip  # noqa: E402
 from app.engine.checkup import (  # noqa: E402
-    EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, Listed, Raw, build_panel, evaluate, is_common,
+    EPOCH, FIN_MAX_AGE_DAYS, HISTORY_DAYS, REASONS, RULE_VERSION, Listed, Raw, build_panel, evaluate, is_common,
 )
 
 SESSION = date(2026, 12, 21)
@@ -83,7 +83,7 @@ def main() -> int:
     common = np.array([is_common(market, s, names.get(s, ""), kinds[s]) for s in panel.symbols])
     result = evaluate(panel, common, np.array([shares.get(s, np.nan) for s in panel.symbols]), listing, fins)
 
-    with open(root / f"final/reference_{market.lower()}_20261221.csv") as f:
+    with open(root / f"final/reference_{market.lower()}_20261221_{RULE_VERSION}.csv") as f:
         want = {r["symbol"]: r for r in csv.DictReader(f)}
     index = {s: j for j, s in enumerate(panel.symbols)}
     ours = {s for s, j in index.items() if result.status[j] == "OK"}
