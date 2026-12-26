@@ -27,9 +27,11 @@ jobs:
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22   # 파이프라인과 같은 버전
           cache: pnpm
       - name: Install deps
         run: pnpm install --frozen-lockfile
       - name: API build (prisma generate + nest build)
         run: cd apps/api && pnpm prisma:generate && pnpm build
+      - name: API tests (형 검사 포함)
+        run: pnpm -C apps/api type-check && pnpm -C apps/api test
