@@ -44,7 +44,7 @@ def db_rows(stock_id: int, bars: Bars, keep_from: date) -> list[dict]:
     ]
 
 
-def raw_series(symbol: str, bars: Bars) -> Raw | None:
+def raw_series(symbol: str, bars: Bars, traded_on: date | None = None) -> Raw | None:
     """점검 계산이 쓰는 값. 시험 때처럼 종가와 조정 종가만 있으면 그날을 쓴다. 가격이 하나도 없으면 None"""
     keep = np.isfinite(bars["close"]) & np.isfinite(bars["adj"]) & (bars["close"] > 0) & (bars["adj"] > 0)
     if not keep.any():
@@ -52,7 +52,7 @@ def raw_series(symbol: str, bars: Bars) -> Raw | None:
     # 분할은 가격이 빈 날(거래 정지 중)에 적혀 오기도 한다 — 빈 날을 버리기 전에 뽑는다
     splits = tuple((int(d), float(x)) for d, x in zip(bars["days"], np.nan_to_num(bars["split"])) if x > 0)
     return Raw(symbol, bars["days"][keep], bars["close"][keep], bars["adj"][keep],
-               np.nan_to_num(bars["volume"][keep].astype(float)), splits)
+               np.nan_to_num(bars["volume"][keep].astype(float)), splits, None if traded_on is None else (traded_on - EPOCH).days)
 
 
 def _number(value) -> float | None:

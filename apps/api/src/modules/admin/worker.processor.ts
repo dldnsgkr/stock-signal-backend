@@ -490,24 +490,18 @@ export class PipelineProcessor {
   // 18일간 전면 중단됐다. 보조 데이터는 시그널을 볼모로 잡지 않는다.
   private async validateDataContract(
     market: string,
+    latest: Date | null,
   ): Promise<{ violations: string[]; warnings: string[] }> {
     const problems: string[] = [];
     const warnings: string[] = [];
     const dayMs = 86400000;
 
     // 1. 가격 신선도 — 최신 수집일이 4일(주말+휴일 감안) 넘게 오래되면 위반
-    type MaxDateRow = { d: Date | null };
-    const [priceMax] = await this.prisma.$queryRaw<MaxDateRow[]>`
-      SELECT MAX(p.date) AS d FROM price_daily p
-      JOIN stocks s ON s.id = p.stock_id
-      JOIN markets m ON m.id = s.market_id
-      WHERE m.code = ${market}
-    `;
-    if (!priceMax?.d) {
+    if (!latest) {
       problems.push('가격 데이터 없음');
     } else {
-      const ageDays = (Date.now() - priceMax.d.getTime()) / dayMs;
-      if (ageDays > 4) problems.push(`가격 최신일 ${priceMax.d.toISOString().slice(0, 10)} (${Math.floor(ageDays)}일 경과)`);
+      const ageDays = (Date.now() - latest.getTime()) / dayMs;
+      if (ageDays > 4) problems.push(`가격 최신일 ${latest.toISOString().slice(0, 10)} (${Math.floor(ageDays)}일 경과)`);
 
       // 2. 커버리지 — 최신일에 가격이 있는 종목이 활성 종목의 절반 미만이면 위반
       type CountRow = { n: bigint };
@@ -515,7 +509,7 @@ export class PipelineProcessor {
         SELECT COUNT(DISTINCT p.stock_id) AS n FROM price_daily p
         JOIN stocks s ON s.id = p.stock_id
         JOIN markets m ON m.id = s.market_id
-        WHERE m.code = ${market} AND p.date = ${priceMax.d}
+        WHERE m.code = ${market} AND p.date = ${latest}
       `;
       const active = await this.prisma.stock.count({ where: { market: { code: market }, isActive: true } });
       const covered = Number(cov?.n ?? 0);
@@ -555,6 +549,17 @@ export class PipelineProcessor {
     return { violations: problems, warnings };
   }
 
+  /** 시세가 한 줄이라도 있는 가장 늦은 날. 거래일이 아닐 수 있다 — 휴장일에도 야후가 장외 종목 한둘의 봉을 준다(미국 2026-09-07 RVPH, 12-25 VSTD) */
+  private async lastPriceDate(market: string): Promise<Date | null> {
+    const [row] = await this.prisma.$queryRaw<{ d: Date | null }[]>`
+      SELECT MAX(p.date) AS d FROM price_daily p
+      JOIN stocks s ON s.id = p.stock_id
+      JOIN markets m ON m.id = s.market_id
+      WHERE m.code = ${market}
+    `;
+    return row?.d ?? null;
+  }
+
   private async isDone(queue: Queue, jobId: string): Promise<boolean> {
     try {
       const j = await queue.getJob(jobId);
@@ -568,19 +573,22 @@ export class PipelineProcessor {
   /**
    * 종목 점검 — 이번 실행에서 받은 시세(분석 서비스의 임시 파일)로 계산해 저장한다.
    * 보류되거나 실패해도 예외를 던지지 않는다. 시그널 생성은 이 결과와 상관없이 이어져야 한다.
+   * 정상이면 점검한 거래일(YYYY-MM-DD), 아니면 null 을 돌려준다.
    */
-  private async runCheckup(market: string): Promise<void> {
-    let alert;
+  private async runCheckup(market: string): Promise<string | null> {
+    let alert, session: string | null = null;
     try {
       const analysisUrl = this.config.get('ANALYSIS_SERVICE_URL', 'http://localhost:8000');
       const result = await callAnalysis(`${analysisUrl}/checkup/run`, { market }, CHECKUP_TIMEOUT_MS);
       this.logger.log(`[Pipeline] Checkup ${market}: ${JSON.stringify(result)}`);
       alert = checkupAlert(result);
+      if (result.status === 'OK') session = result.session;
     } catch (err) {
       alert = checkupFailure(err);
       this.logger.error(`[Pipeline] Checkup ${market} failed: ${alert.detail}`);
     }
     if (alert) await this.alert.send({ ...alert, market }).catch(e => this.logger.error(`Checkup alert failed: ${e}`));
+    return session;
   }
 
   @Process({ name: 'run', concurrency: 2 })
@@ -649,9 +657,16 @@ export class PipelineProcessor {
     }
     await safeProgress(job, 80);
 
-    // Phase 2.5: 데이터 계약 검증 — 위반 시 시그널 생성 전에 중단, 경고는 알리고 진행
+    // Phase 2.5: 종목 점검 (시그널을 대신할 새 계산 — 실패해도 시그널은 계속).
+    // 시그널용 검사에 걸리는 날에도 돌아야 하고, 받은 시세가 온전한지와 그 시세의 마지막 거래일을 여기서 안다.
+    await step('checkup');
+    this.logger.log(`[Pipeline] Phase 2.5: checkup`);
+    const checked = await this.runCheckup(market);
+    const latest = checked ? new Date(checked) : await this.lastPriceDate(market);
+
+    // Phase 2.6: 데이터 계약 검증 — 위반 시 시그널 생성 전에 중단, 경고는 알리고 진행
     await step('data-contract');
-    const { violations, warnings } = await this.validateDataContract(market);
+    const { violations, warnings } = await this.validateDataContract(market, latest);
     if (violations.length > 0) {
       await this.alert.send({
         type: 'error',
@@ -659,8 +674,6 @@ export class PipelineProcessor {
         market,
         detail: violations.join(' · '),
       });
-      // 이 검사는 시그널용이다. 점검은 자료를 스스로 살펴 보류하므로 함께 막지 않는다
-      await this.runCheckup(market);
       throw new Error(`[데이터 계약 위반] ${violations.join(' · ')}`);
     }
     if (warnings.length > 0) {
@@ -674,23 +687,19 @@ export class PipelineProcessor {
     }
     this.logger.log(`[Pipeline] Data contract OK for ${market}`);
 
-    // Phase 2.6: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
-    // 수집을 마친 뒤에도 최신 가격일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
+    // Phase 2.7: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
+    // 수집을 마친 뒤에도 마지막 거래일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
     // 수집은 이미 끝났으므로 뉴스·재무·거시는 평소대로 쌓인다. 근거: session-guard.ts
     if (job.data.skipIfSessionScored) {
-      const [latest] = await this.prisma.$queryRaw<{ d: Date | null }[]>`
-        SELECT MAX(p.date) AS d FROM price_daily p
-        JOIN stocks s ON s.id = p.stock_id
-        JOIN markets m ON m.id = s.market_id
-        WHERE m.code = ${market}
-      `;
       const lastRun = await this.prisma.recommendationRun.findFirst({
         where: { marketCode: market },
         orderBy: { executedAt: 'desc' },
         select: { executedAt: true },
       });
-      if (isSessionAlreadyScored(market, latest?.d ?? null, lastRun?.executedAt ?? null)) {
-        const session = latest!.d!.toISOString().slice(0, 10);
+      if (isSessionAlreadyScored(market, latest, lastRun?.executedAt ?? null)) {
+        const session = latest!.toISOString().slice(0, 10);
+        // 야후가 끝까지 거절해도 수집 작업은 성공으로 끝나 휴장일과 똑같아 보인다. 휴장일이라는 말은 점검이 정상일 때만 믿는다
+        if (!checked) throw new Error(`${session} 뒤의 시세가 없고 점검도 정상이 아님 — 휴장일이 아니라 시세를 못 받은 것일 수 있음`);
         this.logger.warn(
           `[Pipeline] ${market} 최신 세션 ${session} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
           `— 새 봉 없음(휴장일로 판단), 시그널·SELL 생성을 건너뜀`,
@@ -699,11 +708,6 @@ export class PipelineProcessor {
         return { market, done: true, skipped: 'session-already-scored', session };
       }
     }
-
-    // Phase 2.7: 종목 점검 (시그널을 대신할 새 계산 — 실패해도 시그널은 계속)
-    await step('checkup');
-    this.logger.log(`[Pipeline] Phase 2.7: checkup`);
-    await this.runCheckup(market);
 
     // Phase 3: 추천 시그널 생성
     await step('recommendations');

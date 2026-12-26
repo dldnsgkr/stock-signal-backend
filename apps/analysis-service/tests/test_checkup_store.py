@@ -168,6 +168,17 @@ async def test_ok_day_is_not_downgraded_by_a_later_hold(db):
     assert await one(db, "SELECT count(*) FROM stock_checks") == (12,)
 
 
+@in_db
+async def test_a_trading_day_without_bars_is_held_under_its_own_date(db):
+    """장이 열렸는데 시세가 오지 않은 날. 앞 거래일을 또 정상이라고 하지 않고 그날을 보류로 남긴다"""
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, TODAY - 1)
+    held = await run(db, "US", [r._replace(last_trade=int(DAYS[TODAY])) for r in raws], TODAY - 1)
+    assert (held["status"], held["session"], held["not_ok_streak"]) == ("HELD", as_date(TODAY).isoformat(), 1)
+    assert await rows(db, "SELECT session_date, status FROM check_runs ORDER BY 1") == [(as_date(TODAY - 1), "OK"), (as_date(TODAY), "HELD")]
+
+
 # ── 새로 생긴 이유 ──────────────────────────────────────────
 @pytest.mark.parametrize("ago,new", [(21, ["HALF"]), (20, [])])
 def test_new_reasons_looks_back_twenty_sessions(ago, new, tmp_path, monkeypatch):

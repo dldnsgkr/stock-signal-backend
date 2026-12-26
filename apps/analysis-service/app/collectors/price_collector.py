@@ -93,9 +93,12 @@ async def collect_prices(
 
             received, meta = _bars(df), ticker.history_metadata
             traded_at = meta.get("regularMarketTime")
-            bars = fill_last_close(received, meta.get("regularMarketPrice"), traded_at.date() if hasattr(traded_at, "date") else None)
+            traded_on = traded_at.date() if hasattr(traded_at, "date") else None
+            if traded_on and unclosed_from and traded_on >= unclosed_from:
+                traded_on = None    # 아직 마감되지 않은 장의 체결이다. 그 장의 봉은 위에서 버렸다
+            bars = fill_last_close(received, meta.get("regularMarketPrice"), traded_on)
             filled += bars is not received
-            raw = raw_series(stock.symbol, bars)
+            raw = raw_series(stock.symbol, bars, traded_on)
             if raw is not None:
                 raws.append(raw)
                 kinds[stock.symbol] = meta.get("instrumentType")

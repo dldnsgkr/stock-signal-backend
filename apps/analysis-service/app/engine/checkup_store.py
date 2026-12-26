@@ -49,7 +49,7 @@ async def run(db: AsyncSession, market: str) -> dict:
     """이번 실행에서 받은 시세로 마지막 거래일을 점검하고 저장한다. notes 는 운영 알림으로 갈 말만 담는다"""
     raws, kinds = run_cache.load_prices(market)
     panel = build_panel(market, raws)
-    session = _date(panel.days[-1])
+    session = _date(max(panel.days[-1], panel.last_open))       # 시세가 오지 않은 거래일은 그날의 보류로 남긴다
 
     stocks = {r.symbol: r for r in await _rows(db, """
         SELECT s.id, s.symbol, s.name, f.session_date, f.status, f.shares, f.shares_date FROM stocks s

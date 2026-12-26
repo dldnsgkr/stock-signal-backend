@@ -12,19 +12,19 @@ def folder(tmp_path, monkeypatch):
     return tmp_path
 
 
-def raw(symbol, n, splits=()):
+def raw(symbol, n, splits=(), last_trade=None):
     k = np.arange(n)
-    return Raw(symbol, 20000 + k, 100.0 + k, 50.0 + k, 1e6 + k, tuple(splits))
+    return Raw(symbol, 20000 + k, 100.0 + k, 50.0 + k, 1e6 + k, tuple(splits), last_trade)
 
 
 def same(a, b):
-    assert a.symbol == b.symbol and a.splits == b.splits
+    assert a.symbol == b.symbol and a.splits == b.splits and a.last_trade == b.last_trade
     for name in ("days", "close", "adj", "volume"):
         assert np.array_equal(getattr(a, name), getattr(b, name)), name
 
 
 def test_prices_come_back_exactly():
-    want = [raw("A", 3), raw("B", 400, [(20001, 2.0), (20050, 0.1)]), raw("0126Z0.KQ", 1)]
+    want = [raw("A", 3), raw("B", 400, [(20001, 2.0), (20050, 0.1)], last_trade=20401), raw("0126Z0.KQ", 1)]
     run_cache.save_prices("KR", 0, want, {"A": "EQUITY", "B": None, "0126Z0.KQ": "ETF"})
     got, kinds = run_cache.load_prices("KR")
     assert len(got) == 3

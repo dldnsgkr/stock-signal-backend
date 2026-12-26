@@ -1,7 +1,7 @@
 """시세 수집이 야후에 요청을 어떻게 보내는가. 진짜 yfinance 를 쓰되 네트워크 자리만 가짜로 바꾼다(CI 에는 yfinance 가 없어 건너뛴다)"""
 import asyncio
 from collections import Counter, namedtuple
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -86,3 +86,11 @@ def test_a_refusal_ends_the_batch_and_says_where_to_go_on(yahoo_asked):
     assert asked == ["AAA", "BBB", "CCC"] and first["refused_at"] == 202 and first["errors"] == 0
     assert collect(["CCC", "DDD"], offset=202)["refused_at"] is None
     assert received() == {"AAA", "BBB", "CCC", "DDD"}
+
+
+@pytest.mark.parametrize("unclosed_from,last_trade", [(date(2026, 12, 19), date(2026, 12, 18)), (date(2026, 12, 18), None)])
+def test_the_last_trade_day_comes_along_unless_that_session_is_still_open(yahoo_asked, monkeypatch, unclosed_from, last_trade):
+    monkeypatch.setattr(price_collector, "first_unclosed_date", lambda market: unclosed_from)
+    collect(["AAA"])
+    (raw,), _ = run_cache.load_prices("US")
+    assert raw.last_trade == (last_trade and (last_trade - date(1970, 1, 1)).days)
