@@ -86,6 +86,12 @@ test('휴장일에 장외 종목 하나의 시세만 와도 휴장일로 알아�
   assert.deepEqual(await run('US', '2026-12-26T09:27:00Z', [['2026-12-25', 1], ['2026-12-24', 6946]], '2026-12-25T09:48:29Z'), { end: 'session-already-scored', steps: ['점검'] });
 });
 
+test('연휴가 길어 마지막 거래일이 나흘 넘게 지나도 휴장일로 알아본다', async () => {
+  // 2027-02-09 설 대체공휴일의 한국 실행. 마지막 거래일은 2-5(금)
+  assert.deepEqual(await run('KR', '2027-02-09T08:34:00Z', [['2027-02-05', 2768]], '2027-02-05T08:44:00Z', { checkup: { ...CHECKED, session: '2027-02-05' } }),
+    { end: 'session-already-scored', steps: ['점검'] });
+});
+
 test('새 시세가 있으면 정시 실행도 모두 만든다', async () => {
   assert.deepEqual(await run('KR', '2026-12-28T08:34:00Z', [['2026-12-28', 2768], ...KR_1224], '2026-12-24T08:44:50Z', { checkup: { ...CHECKED, session: '2026-12-28' } }),
     { end: '끝', steps: ['점검', '시그널', '매도'] });

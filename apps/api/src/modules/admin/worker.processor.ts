@@ -664,7 +664,29 @@ export class PipelineProcessor {
     const checked = await this.runCheckup(market);
     const latest = checked ? new Date(checked) : await this.lastPriceDate(market);
 
-    // Phase 2.6: 데이터 계약 검증 — 위반 시 시그널 생성 전에 중단, 경고는 알리고 진행
+    // Phase 2.6: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
+    // 수집을 마친 뒤에도 마지막 거래일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
+    // 수집은 이미 끝났으므로 뉴스·재무·거시는 평소대로 쌓인다. 근거: session-guard.ts
+    if (job.data.skipIfSessionScored) {
+      const lastRun = await this.prisma.recommendationRun.findFirst({
+        where: { marketCode: market },
+        orderBy: { executedAt: 'desc' },
+        select: { executedAt: true },
+      });
+      if (isSessionAlreadyScored(market, latest, lastRun?.executedAt ?? null)) {
+        const session = latest!.toISOString().slice(0, 10);
+        // 야후가 끝까지 거절해도 수집 작업은 성공으로 끝나 휴장일과 똑같아 보인다. 휴장일이라는 말은 점검이 정상일 때만 믿는다
+        if (!checked) throw new Error(`${session} 뒤의 시세가 없고 점검도 정상이 아님 — 휴장일이 아니라 시세를 못 받은 것일 수 있음`);
+        this.logger.warn(
+          `[Pipeline] ${market} 최신 세션 ${session} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
+          `— 새 봉 없음(휴장일로 판단), 시그널·SELL 생성을 건너뜀`,
+        );
+        await safeProgress(job, 100);
+        return { market, done: true, skipped: 'session-already-scored', session };
+      }
+    }
+
+    // Phase 2.7: 데이터 계약 검증 — 위반 시 시그널 생성 전에 중단, 경고는 알리고 진행
     await step('data-contract');
     const { violations, warnings } = await this.validateDataContract(market, latest);
     if (violations.length > 0) {
@@ -686,28 +708,6 @@ export class PipelineProcessor {
       this.logger.warn(`[Pipeline] Data contract warnings for ${market}: ${warnings.join(' · ')}`);
     }
     this.logger.log(`[Pipeline] Data contract OK for ${market}`);
-
-    // Phase 2.7: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
-    // 수집을 마친 뒤에도 마지막 거래일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
-    // 수집은 이미 끝났으므로 뉴스·재무·거시는 평소대로 쌓인다. 근거: session-guard.ts
-    if (job.data.skipIfSessionScored) {
-      const lastRun = await this.prisma.recommendationRun.findFirst({
-        where: { marketCode: market },
-        orderBy: { executedAt: 'desc' },
-        select: { executedAt: true },
-      });
-      if (isSessionAlreadyScored(market, latest, lastRun?.executedAt ?? null)) {
-        const session = latest!.toISOString().slice(0, 10);
-        // 야후가 끝까지 거절해도 수집 작업은 성공으로 끝나 휴장일과 똑같아 보인다. 휴장일이라는 말은 점검이 정상일 때만 믿는다
-        if (!checked) throw new Error(`${session} 뒤의 시세가 없고 점검도 정상이 아님 — 휴장일이 아니라 시세를 못 받은 것일 수 있음`);
-        this.logger.warn(
-          `[Pipeline] ${market} 최신 세션 ${session} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
-          `— 새 봉 없음(휴장일로 판단), 시그널·SELL 생성을 건너뜀`,
-        );
-        await safeProgress(job, 100);
-        return { market, done: true, skipped: 'session-already-scored', session };
-      }
-    }
 
     // Phase 3: 추천 시그널 생성
     await step('recommendations');

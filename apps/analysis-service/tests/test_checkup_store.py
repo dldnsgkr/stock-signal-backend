@@ -101,7 +101,8 @@ async def add_stocks(db, market, raws):
 
 def cut(raws, last):
     """last 번째 거래일까지만 받은 것처럼"""
-    return [r._replace(days=r.days[:last + 1], close=r.close[:last + 1], adj=r.adj[:last + 1], volume=r.volume[:last + 1]) for r in raws]
+    return [r._replace(days=r.days[:last + 1], close=r.close[:last + 1], adj=r.adj[:last + 1], volume=r.volume[:last + 1],
+                       last_trade=r.last_trade or int(DAYS[last])) for r in raws]
 
 
 async def run(db, market, raws, last=TODAY, listing=True, shares=1e6):

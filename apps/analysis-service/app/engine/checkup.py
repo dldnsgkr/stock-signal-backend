@@ -360,6 +360,8 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
     if p.last_open > p.days[t]:
         # 봉이 절반도 안 온 날은 거래일로 서지 못한다(build_panel). 앞 거래일을 또 점검해 정상이라고 하면 하루가 조용히 빠진다
         hold.append("장이 열렸는데 시세가 절반도 오지 않음")
+    if p.last_open < 0:
+        notes.append("마지막 체결일을 모르는 종목이 절반 넘음 — 시세가 통째로 빠진 날을 알아보지 못함")
     if p.lost[t]:
         hold.append("시장 전체 거래량이 비어 있음")
     repeated = float((p.close[t, eligible] == p.close[t - 1, eligible]).mean()) if eligible.any() else 0.0
