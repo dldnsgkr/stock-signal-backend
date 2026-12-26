@@ -49,7 +49,7 @@ def read(job: tuple[str, str]) -> tuple[Raw, str | None] | None:
                     if s.get("numerator") and s.get("denominator"))
     splits = tuple((d, x) for d, x in splits if last - HISTORY_DAYS < d <= last)
     symbol = Path(path).name.removesuffix(".json.gz")
-    return Raw(symbol, days, close[first], adj[first], volume[first], splits, last), r["meta"].get("instrumentType")
+    return Raw(symbol, days, close[first], adj[first], volume[first], splits), r["meta"].get("instrumentType")
 
 
 def main() -> int:

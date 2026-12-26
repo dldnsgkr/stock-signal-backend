@@ -573,7 +573,7 @@ export class PipelineProcessor {
   /**
    * 종목 점검 — 이번 실행에서 받은 시세(분석 서비스의 임시 파일)로 계산해 저장한다.
    * 보류되거나 실패해도 예외를 던지지 않는다. 시그널 생성은 이 결과와 상관없이 이어져야 한다.
-   * 정상이면 점검한 거래일(YYYY-MM-DD), 아니면 null 을 돌려준다.
+   * 장이 마지막으로 열린 날(YYYY-MM-DD)을 돌려준다. 시세가 오지 않아 보류된 거래일도 그날로 온다. 점검이 실패하면 null.
    */
   private async runCheckup(market: string): Promise<string | null> {
     let alert, session: string | null = null;
@@ -582,7 +582,7 @@ export class PipelineProcessor {
       const result = await callAnalysis(`${analysisUrl}/checkup/run`, { market }, CHECKUP_TIMEOUT_MS);
       this.logger.log(`[Pipeline] Checkup ${market}: ${JSON.stringify(result)}`);
       alert = checkupAlert(result);
-      if (result.status === 'OK') session = result.session;
+      session = result.session;
     } catch (err) {
       alert = checkupFailure(err);
       this.logger.error(`[Pipeline] Checkup ${market} failed: ${alert.detail}`);
@@ -658,11 +658,11 @@ export class PipelineProcessor {
     await safeProgress(job, 80);
 
     // Phase 2.5: 종목 점검 (시그널을 대신할 새 계산 — 실패해도 시그널은 계속).
-    // 시그널용 검사에 걸리는 날에도 돌아야 하고, 받은 시세가 온전한지와 그 시세의 마지막 거래일을 여기서 안다.
+    // 시그널용 검사에 걸리는 날에도 돌아야 하고, 장이 마지막으로 열린 날을 여기서 안다.
     await step('checkup');
     this.logger.log(`[Pipeline] Phase 2.5: checkup`);
-    const checked = await this.runCheckup(market);
-    const latest = checked ? new Date(checked) : await this.lastPriceDate(market);
+    const session = await this.runCheckup(market);
+    const latest = session ? new Date(session) : await this.lastPriceDate(market);
 
     // Phase 2.6: 휴장일 중복 채점 방지 (정시 자동 호출만 — 수동 실행은 항상 채점한다).
     // 수집을 마친 뒤에도 마지막 거래일이 직전 런이 이미 채점한 세션이면 새 봉이 없는 것이다.
@@ -674,15 +674,15 @@ export class PipelineProcessor {
         select: { executedAt: true },
       });
       if (isSessionAlreadyScored(market, latest, lastRun?.executedAt ?? null)) {
-        const session = latest!.toISOString().slice(0, 10);
-        // 야후가 끝까지 거절해도 수집 작업은 성공으로 끝나 휴장일과 똑같아 보인다. 휴장일이라는 말은 점검이 정상일 때만 믿는다
-        if (!checked) throw new Error(`${session} 뒤의 시세가 없고 점검도 정상이 아님 — 휴장일이 아니라 시세를 못 받은 것일 수 있음`);
+        const day = latest!.toISOString().slice(0, 10);
+        // 야후가 끝까지 거절해도 수집 작업은 성공으로 끝난다. 점검이 날짜를 말해 주지 못하면 휴장일이라고 할 수 없다
+        if (!session) throw new Error(`${day} 뒤의 시세가 없고 점검도 실패함 — 휴장일이 아니라 시세를 못 받은 것일 수 있음`);
         this.logger.warn(
-          `[Pipeline] ${market} 최신 세션 ${session} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
+          `[Pipeline] ${market} 최신 세션 ${day} 은 ${lastRun!.executedAt.toISOString()} 런이 이미 채점함 ` +
           `— 새 봉 없음(휴장일로 판단), 시그널·SELL 생성을 건너뜀`,
         );
         await safeProgress(job, 100);
-        return { market, done: true, skipped: 'session-already-scored', session };
+        return { market, done: true, skipped: 'session-already-scored', session: day };
       }
     }
 

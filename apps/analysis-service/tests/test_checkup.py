@@ -35,7 +35,7 @@ def raw(symbol, wobble=0.01, n=N, price=100.0, volume=1e8, closes=None, splits=(
     c = np.array(closes, float) if closes is not None else price * np.where(np.arange(n) % 2, 1 + wobble, 1.0)
     keep = np.array([i not in skip for i in range(len(c))])
     v = np.broadcast_to(np.asarray(volume, float), c.shape).copy()
-    return Raw(symbol, DAYS[-len(c):][keep], c[keep], c[keep].copy(), v[keep], tuple(splits), TODAY)
+    return Raw(symbol, DAYS[-len(c):][keep], c[keep], c[keep].copy(), v[keep], tuple(splits))
 
 
 def crowd(n=12, suffix="0.KS", **kw):
@@ -388,24 +388,16 @@ def test_halted_stocks_are_not_counted_as_missing():
     assert not r.hold
 
 
-@pytest.mark.parametrize("traded,arrived,held", [(90, 0, True), (90, 4, True), (50, 0, True), (49, 0, False), (1, 1, False), (None, 4, False)])
+@pytest.mark.parametrize("traded,arrived,held", [(90, 0, True), (50, 0, True), (49, 0, False), (1, 1, False), (2, 2, True), (None, 1, False), (None, 4, True)])
 def test_hold_when_the_market_opened_but_its_bars_did_not_come(traded, arrived, held):
     """장이 열렸는데 봉이 절반도 안 오면 그날은 거래일로 서지 못하고 앞 거래일이 마지막이 된다. 그것을 정상이라고 하면 하루가 조용히 빠진다.
-    휴장일에 장외 종목 하나의 봉만 온 날(미국 2026-12-25)은 여느 휴장일과 같다"""
+    열린 날인지는 체결일(절반)이나 온 봉(1%)으로 안다. 휴장일에도 장외 종목 한둘의 봉은 온다(미국 2026-12-25)"""
     raws = [raw(f"1{i:04d}0.KS", wobble=.01 + i * 1e-4, skip=() if i < arrived else (N - 1,))
             ._replace(last_trade=None if traded is None else int(DAYS[-1 if i < traded else -2])) for i in range(100)]
     panel, r = run("KR", raws)
     assert panel.days[-1] == DAYS[-2]
     assert any("오지 않음" in h for h in r.hold) is held
     assert bool(panel.last_open == DAYS[-1]) is held
-
-
-@pytest.mark.parametrize("unknown,told", [(6, False), (7, True)])
-def test_tells_when_the_last_trade_days_stop_coming(unknown, told):
-    """야후나 yfinance 의 형식이 바뀌어 체결일이 오지 않으면 위의 보류가 소리 없이 멎는다"""
-    raws = [s._replace(last_trade=None) if i < unknown else s for i, s in enumerate(crowd())]
-    _, r = run("KR", raws)
-    assert not r.hold and any("체결일" in n for n in r.notes) is told
 
 
 @pytest.mark.parametrize("silent,held", [(3, True), (2, False)])

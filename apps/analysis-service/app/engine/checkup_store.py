@@ -63,6 +63,8 @@ async def run(db: AsyncSession, market: str) -> dict:
     fins, alerts = await _kr_financials(db) if market == "KR" else (None, [])
     if market == "KR" and listing is None:
         alerts += _listing_age(stocks.values(), session)
+    if sum(r.last_trade is None for r in raws) > len(raws) / 2:
+        alerts.append("마지막 체결일을 모르는 종목이 절반 넘음 — 시세가 한 줄도 오지 않은 거래일을 휴장일로 읽을 수 있음")
 
     last_ok = await _last_ok(db, market)
     result = evaluate(panel, common, shares, listing, fins, Before(

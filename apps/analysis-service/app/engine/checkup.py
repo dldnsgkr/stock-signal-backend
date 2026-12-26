@@ -82,7 +82,7 @@ class Panel:
     first: np.ndarray
     lost: np.ndarray       # 거래량이 통째로 빠진 날인가 [T]
     splits: list[tuple[tuple[int, float], ...]]
-    last_open: int         # 절반 넘는 종목이 마지막으로 거래된 날. 봉이 오지 않은 거래일도 이것으로 안다. 모르면 -1
+    last_open: int         # 장이 마지막으로 열린 날. 시세가 절반도 오지 않아 days 에 없는 거래일일 수 있다
 
 
 @dataclass
@@ -196,9 +196,12 @@ def build_panel(market: str, raws: Sequence[Raw]) -> Panel:
     # t 뒤의 보정을 모두 곱해 과거 가격을 지금 단위로 맞춘다. 마지막 날 값은 바뀌지 않는다
     later = np.cumsum(np.log(fix[::-1]), 0)[::-1]
     scale = np.vstack([np.exp(-later[1:]), np.ones(len(raws))])
+    # 종목 절반이 거래됐거나 1% 넘게 시세가 온 날은 장이 열린 날이다. 휴장일에도 장외 종목 한둘의 시세는 온다(미국 2026-09-07, 12-25)
     traded = sorted((-1 if r.last_trade is None else r.last_trade for r in raws), reverse=True)
+    came = sorted((int(r.days[-1]) for r in raws), reverse=True)
+    last_open = max(traded[(len(raws) - 1) // 2], came[len(raws) // 100])
     return Panel(market, days, [r.symbol for r in raws], close * scale, adj * scale, ret, volume, turnover,
-                 present, first, lost, [r.splits for r in raws], traded[(len(raws) - 1) // 2])
+                 present, first, lost, [r.splits for r in raws], last_open)
 
 
 # ── 한국 재무: 그날 알 수 있던 것만 ─────────────────────────
@@ -358,10 +361,8 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
     hold, notes = [], []
     t, count = len(p.days) - 1, max(int(eligible.sum()), 1)
     if p.last_open > p.days[t]:
-        # 봉이 절반도 안 온 날은 거래일로 서지 못한다(build_panel). 앞 거래일을 또 점검해 정상이라고 하면 하루가 조용히 빠진다
+        # 앞 거래일을 또 점검해 정상이라고 하면 하루가 조용히 빠지고, 워커는 휴장일로 읽는다
         hold.append("장이 열렸는데 시세가 절반도 오지 않음")
-    if p.last_open < 0:
-        notes.append("마지막 체결일을 모르는 종목이 절반 넘음 — 시세가 통째로 빠진 날을 알아보지 못함")
     if p.lost[t]:
         hold.append("시장 전체 거래량이 비어 있음")
     repeated = float((p.close[t, eligible] == p.close[t - 1, eligible]).mean()) if eligible.any() else 0.0
