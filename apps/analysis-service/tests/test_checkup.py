@@ -1,4 +1,4 @@
-"""점검 계산(check_v1). 가격은 모두 손으로 만든 것이다.
+"""점검 계산(check_v2). 가격은 모두 손으로 만든 것이다.
 
 여기 규칙은 2016~2026년 자료로 시험해 합격한 것이라, 식이 조금만 달라져도 화면의
 '100개 중 몇 개' 가 거짓이 된다. 실제 자료와의 대조는 scripts/checkup_parity.py 가 한다.
@@ -81,9 +81,16 @@ def test_us_unadjusted_split_is_repaired():
     assert r.facts["ret20"][j] == pytest.approx(0, abs=1e-9)
 
 
-def test_us_real_crash_is_kept():
-    r, j = check("US", raw("CRSH", closes=flat_then(np.full(10, 35.7))))   # 분할 기록도, 정수 비율도 아니다
-    assert {"PLUNGE", "HALF"} <= set(r.reasons[j])
+@pytest.mark.parametrize("last", [50.0, 35.7, 10.0])   # 정확히 반토막이나 10분의 1 이어도 분할 기록이 없으면 진짜 급락이다
+def test_us_crash_without_a_split_record_is_kept(last):
+    r, j = check("US", raw("CRSH", closes=flat_then(np.full(10, last))))
+    assert r.facts["ret20"][j] == pytest.approx(last / 100 - 1)
+    assert {"VOLATILE", "PLUNGE", "HALF"} <= set(r.reasons[j])
+
+
+def test_us_surge_without_a_split_record_is_kept():
+    r, j = check("US", raw("SURG", closes=flat_then(np.full(10, 200.0))))
+    assert r.facts["ret20"][j] == pytest.approx(1.0) and "SPIKE" in r.reasons[j]
 
 
 def test_kr_move_beyond_limit_is_flattened():

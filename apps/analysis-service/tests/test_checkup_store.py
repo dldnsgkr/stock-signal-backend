@@ -29,7 +29,7 @@ from sqlalchemy.pool import NullPool
 from app.collectors.dart_math import Fin
 from app.collectors.financial_collector import _upsert_shares
 from app.engine import checkup_store, run_cache
-from app.engine.checkup import EPOCH, Listed, Raw
+from app.engine.checkup import EPOCH, RULE_VERSION, Listed, Raw
 from app.routers.checkup import CheckupRequest, run_checkup
 
 MIGRATION = Path(__file__).resolve().parents[3] / "apps/api/prisma/migrations/20261223_add_checkup_tables/migration.sql"
@@ -126,10 +126,10 @@ async def one(db, sql, **params):
 async def add_record(db, symbol, i, reasons):
     """i 번째 거래일에 점검한 기록을 넣는다"""
     await db.execute(text("""
-        WITH r AS (INSERT INTO check_runs (market, session_date, rule_version, status) VALUES ('US', :d, 'check_v1', 'OK') RETURNING id)
+        WITH r AS (INSERT INTO check_runs (market, session_date, rule_version, status) VALUES ('US', :d, :rule, 'OK') RETURNING id)
         INSERT INTO stock_checks (stock_id, session_date, market, run_id, vol_grade, reasons, reason_count, turnover20)
         SELECT s.id, :d, 'US', r.id, 1, :reasons, :n, 1e7 FROM stocks s, r WHERE s.symbol = :symbol"""),
-        {"d": as_date(i), "symbol": symbol, "reasons": reasons, "n": len(reasons)})
+        {"d": as_date(i), "symbol": symbol, "reasons": reasons, "n": len(reasons), "rule": RULE_VERSION})
 
 
 # ── 같은 날을 다시 돌려도 ───────────────────────────────────
@@ -249,9 +249,9 @@ async def test_failed_run_is_recorded(db):
 async def test_hold_when_far_fewer_than_recent_days(db):
     raws = crowd("US")
     await add_stocks(db, "US", raws)
-    add = "INSERT INTO check_runs (market, session_date, rule_version, status, eligible_count) VALUES ('US', :d, 'check_v1', 'OK', 100)"
+    add = "INSERT INTO check_runs (market, session_date, rule_version, status, eligible_count) VALUES ('US', :d, :rule, 'OK', 100)"
     for i in range(4):
-        await db.execute(text(add), {"d": as_date(TODAY - 9 + i)})
+        await db.execute(text(add), {"d": as_date(TODAY - 9 + i), "rule": RULE_VERSION})
     for _ in range(2):                                                  # 견줄 날이 네 번뿐이다. 다시 돌려도 자기 자신은 세지 않는다
         assert (await run(db, "US", raws, TODAY - 5))["status"] == "OK"
     assert (await run(db, "US", raws))["status"] == "HELD"              # 100 100 100 100 12 → 보통 100
@@ -293,7 +293,7 @@ async def test_month_end_copied_once(db):
     for last in (YEAR_END + 1, YEAR_END + 1, YEAR_END + 2):         # 새해 첫 거래일을 두 번 돌려도
         await run(db, "US", raws, last)
         assert await one(db, "SELECT count(*), min(session_date), max(session_date) FROM check_outcomes") == (13, as_date(YEAR_END), as_date(YEAR_END))
-    assert await one(db, "SELECT market, rule_version, reasons, reason_count, scored_at FROM check_outcomes WHERE stock_id = 1") == ("US", "check_v1", ["HALF"], 1, None)
+    assert await one(db, "SELECT market, rule_version, reasons, reason_count, scored_at FROM check_outcomes WHERE stock_id = 1") == ("US", RULE_VERSION, ["HALF"], 1, None)
 
 
 @in_db

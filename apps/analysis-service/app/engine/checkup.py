@@ -1,12 +1,13 @@
 """
-종목 점검 계산(check_v1) — numpy 만 쓴다. 네트워크·DB·pandas 를 타지 않는다(CI 가 numpy 만 설치한다).
+종목 점검 계산(check_v2) — numpy 만 쓴다. 네트워크·DB·pandas 를 타지 않는다(CI 가 numpy 만 설치한다).
 
 2016~2026년 자료로 시험해 합격한 규칙을 그대로 옮긴 것이다. 정의와 근거는 워크스페이스
 `docs/superpowers/specs/2026-12-22-stock-checkup-design.md` 5장·7장, 시험 코드는
 `~/stock-signal-archive/longterm-20261222/code/`(base.py flags.py us_base.py us_run.py).
+check_v2 는 미국 가격 정리만 다르다 — 분할 기록이 있을 때만 고친다(시험은 같은 곳의 `v2-us-splits/`). 한국은 v1 과 같다.
 
 ⚠️ 식을 고치면 화면의 '100개 중 몇 개' 가 거짓이 된다. 고친 뒤에는 scripts/checkup_parity.py 가
-   여전히 '다름 0' 이어야 하고, 정의 자체를 바꾸려면 새로 시험한 뒤 check_v2 로 올린다.
+   여전히 '다름 0' 이어야 하고, 정의 자체를 바꾸려면 새로 시험한 뒤 RULE_VERSION 을 올린다.
 """
 import re
 from dataclasses import dataclass
@@ -17,7 +18,7 @@ import numpy as np
 
 from app.collectors.dart_math import Fin
 
-RULE_VERSION = "check_v1"
+RULE_VERSION = "check_v2"
 # 시장마다 시험에 합격한 일곱 개. 이 순서로 저장하고 보여 준다
 REASONS = {
     "KR": ("VOLATILE", "LOSS", "PRICEY", "SPIKE", "HALF", "DILUTION", "NEW"),
@@ -143,14 +144,11 @@ def _fix_kr(q: float, day: int, traded_before: bool, splits) -> float | None:
 
 
 def _fix_us(q: float, day: int, splits) -> float | None:
-    """2배 이상·절반 이하 움직임 가운데 분할로 설명되는 것"""
+    """2배 이상·절반 이하 움직임 가운데 분할 기록과 맞는 것. 기록이 없으면 진짜 급등락이다.
+    v1 은 정수 비율에 가까워도 고쳤는데 거의 모두 진짜 급락을 지운 것이었다(10년 466건, 그날 거래대금이 평소의 637배)"""
     for d, x in splits:
         if abs(d - day) <= 10 and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
             return min((x, 1 / x), key=lambda k: abs(np.log(q * k)))
-    up = q if q >= 1 else 1 / q
-    n = round(up)
-    if n >= 2 and abs(up / n - 1) <= .03:
-        return 1 / n if q >= 1 else n
     return None
 
 
