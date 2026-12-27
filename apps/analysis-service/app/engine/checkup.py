@@ -40,7 +40,7 @@ MAX_MISSING = 0.05                         # 마지막으로 정상이던 날 �
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
-MERGE_VOLUME = 10                          # 10년 동안 반영되지 않은 병합은 거의 9배 이하, 병합 곁의 진짜 급등은 모두 230배 이상이었다
+SPLIT_VOLUME = 10                          # 10년 동안 잘못 반영된 병합은 거의 9배 이하, 병합 곁의 진짜 급등은 230배, 급락은 45배 이상이었다
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
 EPOCH = date(1970, 1, 1)
@@ -359,18 +359,20 @@ def listing_is_current(p: Panel, common: np.ndarray, listing: dict[str, Listed])
     return same.size > 0 and same.mean() >= LISTING_FRESH
 
 
-def _merge_missed(p: Panel) -> np.ndarray:
+def _split_mismatch(p: Panel) -> np.ndarray:
     """야후가 병합(여러 주를 한 주로 합침)을 앞 가격에 반영하지 않은 종목. 그대로 두면 '20일 동안 +1,316%' 같은 거짓을 보여 준다(2026-12 의 CAN).
     1년 안에 값이 두 배 넘게 뛰었는데 거래된 주식 수는 평소보다 준 날이 있는지 본다. 진짜로 뛴 날에는 몇 배로 는다(10년 동안 2,132번 가운데 1,811번이 5배 넘음).
-    곁에 병합 기록이 있고 그 비율이 움직임의 절반 넘게 설명하면 MERGE_VOLUME 배까지 본다. 병합한 날 거래가 함께 는 종목이 있다"""
+    곁에 분할·병합 기록이 있고 그 비율이 움직임의 절반 넘게 설명하면 SPLIT_VOLUME 배까지, 떨어진 날도 본다 — 병합한 날 거래가 함께 는 종목도 있고,
+    앞 가격만 고쳐지고 실제 가격은 그대로라 하루 −99% 로 보이는 종목도 있다(2026-12-18 의 BFLR). 기록이 없으면 급락은 진짜다"""
     start = len(p.days) - YEAR
     out = np.zeros(len(p.symbols), bool)
-    for i, j in zip(*np.where(p.ret[start:] >= 1)):
+    for i, j in zip(*np.where((p.ret[start:] >= 1) | (p.ret[start:] <= -.5))):
         t = start + i
-        jump = np.log1p(p.ret[t, j])
-        recorded = any(abs(d - p.days[t]) <= SPLIT_NEAR and abs(jump + np.log(x)) < jump / 2 for d, x in p.splits[j])
+        move = np.log1p(p.ret[t, j])
+        recorded = any(abs(d - p.days[t]) <= SPLIT_NEAR and min(abs(move + np.log(x)), abs(move - np.log(x))) < abs(move) / 2 for d, x in p.splits[j])
+        limit = SPLIT_VOLUME if recorded else 1 if move > 0 else 0
         before = p.volume[:t, j][p.present[:t, j]]
-        if len(before) >= MIN_SESSIONS and p.volume[t, j] < np.median(before[-20:]) * (MERGE_VOLUME if recorded else 1):
+        if len(before) >= MIN_SESSIONS and p.volume[t, j] < np.median(before[-20:]) * limit:
             out[j] = True
     return out
 
@@ -404,7 +406,7 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
     elif before.usual_count and eligible.sum() < MIN_OF_USUAL * before.usual_count:
         hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {before.usual_count:,.0f}개)")
     if p.market != "KR":                                    # 견줄 거래소 기준가가 없어 가격의 모양으로 본다
-        for j in np.where(_merge_missed(p))[0]:
+        for j in np.where(_split_mismatch(p))[0]:
             status[j] = "PRICE_CHECK"
         return hold, notes
     if listing is None:

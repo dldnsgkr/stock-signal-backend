@@ -537,6 +537,13 @@ def test_us_recorded_reverse_split_that_does_not_fit_is_price_check(real, traded
     assert r.status[j] == status and not r.hold
 
 
+@pytest.mark.parametrize("traded,recorded,status", [(9.9, True, "PRICE_CHECK"), (10.0, True, "OK"), (0.5, False, "OK")])
+def test_us_reverse_split_in_the_past_prices_only_is_price_check(traded, recorded, status):
+    """기록과 앞 가격에는 100대 1 병합이 들어갔는데 실제 가격은 그대로다 — 하루 −99% 로 보인다(2026-12-18 의 BFLR). 기록이 없으면 진짜 폭락이다"""
+    r, j = check("US", merged(times=0.008, traded=traded, splits=[(MERGED_ON, 1 / 100)] if recorded else []))
+    assert r.status[j] == status and not r.hold
+
+
 @pytest.mark.parametrize("ago,status", [(251, "PRICE_CHECK"), (252, "OK")])
 def test_us_missed_split_matters_only_inside_the_year_we_look_at(ago, status):
     assert (lambda r, j: r.status[j])(*check("US", merged(ago=ago, before=30))) == status

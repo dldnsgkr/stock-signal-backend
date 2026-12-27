@@ -170,6 +170,19 @@ async def test_ok_day_is_not_downgraded_by_a_later_hold(db):
 
 
 @in_db
+async def test_a_stock_we_knew_before_its_first_price_is_not_called_new(db):
+    raws = crowd("US")
+    for i in (0, 1):
+        raws[i] = raws[i]._replace(**{k: getattr(raws[i], k)[TODAY - 99:TODAY + 1] for k in ("days", "close", "adj", "volume")})
+    await add_stocks(db, "US", raws)
+    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 1"), {"d": as_date(TODAY - 200)})
+    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 2"), {"d": as_date(TODAY - 99)})
+    await run(db, "US", raws)
+    got = await rows(db, "SELECT 'NEW' = ANY(c.reasons), 'NEW' = ANY(c.unknown), f.listed_on FROM stock_checks c JOIN stock_facts f USING (stock_id) WHERE stock_id < 3 ORDER BY stock_id")
+    assert got == [(False, True, None), (True, False, as_date(TODAY - 99))]
+
+
+@in_db
 async def test_a_trading_day_without_bars_is_held_under_its_own_date(db):
     """장이 열렸는데 시세가 오지 않은 날. 앞 거래일을 또 정상이라고 하지 않고 그날을 보류로 남긴다"""
     raws = crowd("US")
@@ -188,19 +201,6 @@ async def test_tells_when_the_last_trade_days_stop_coming(db):
     for unknown, told in ((6, False), (7, True)):
         result = await run(db, "US", [r._replace(last_trade=-1) if i < unknown else r for i, r in enumerate(raws)])
         assert result["status"] == "OK" and any("체결일" in n for n in result["notes"]) is told
-
-
-@in_db
-async def test_a_stock_we_knew_before_its_first_price_is_not_called_new(db):
-    raws = crowd("US")
-    for i in (0, 1):
-        raws[i] = raws[i]._replace(**{k: getattr(raws[i], k)[TODAY - 99:TODAY + 1] for k in ("days", "close", "adj", "volume")})
-    await add_stocks(db, "US", raws)
-    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 1"), {"d": as_date(TODAY - 200)})
-    await db.execute(text("UPDATE stocks SET created_at = :d WHERE id = 2"), {"d": as_date(TODAY - 99)})
-    await run(db, "US", raws)
-    got = await rows(db, "SELECT 'NEW' = ANY(c.reasons), 'NEW' = ANY(c.unknown), f.listed_on FROM stock_checks c JOIN stock_facts f USING (stock_id) WHERE stock_id < 3 ORDER BY stock_id")
-    assert got == [(False, True, None), (True, False, as_date(TODAY - 99))]
 
 
 # ── 새로 생긴 이유 ──────────────────────────────────────────
