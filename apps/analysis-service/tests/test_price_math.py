@@ -109,6 +109,11 @@ def test_infinite_price_is_dropped():
     assert [r["date"].day for r in db_rows(7, broken, keep_from=date(2026, 12, 1))] == [14, 17]
 
 
+def test_raw_carries_the_last_trade_day():
+    assert raw_series("A", bars()).last_trade is None
+    assert raw_series("A", bars(), date(2026, 12, 18)).last_trade == (date(2026, 12, 18) - date(1970, 1, 1)).days
+
+
 def test_raw_is_none_without_any_price():
     assert raw_series("A", bars(close=[NAN] * 4)) is None
     assert raw_series("A", bars(close=[0.0] * 4)) is None

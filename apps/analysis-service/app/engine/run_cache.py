@@ -39,6 +39,7 @@ def save_prices(market: str, offset: int, raws: list[Raw], kinds: dict[str, str 
         symbols=np.array([r.symbol for r in raws], str),
         kinds=np.array([kinds.get(r.symbol) or "" for r in raws], str),
         sizes=np.array([len(r.days) for r in raws], np.int64),
+        last_trade=np.array([-1 if r.last_trade is None else r.last_trade for r in raws], np.int64),
         days=joined("days", np.int64), close=joined("close", float), adj=joined("adj", float), volume=joined("volume", float),
         split_of=np.array([s[0] for s in splits], np.int64),
         split_day=np.array([s[1] for s in splits], np.int64),
@@ -58,7 +59,9 @@ def load_prices(market: str) -> tuple[list[Raw], dict[str, str | None]]:
             part = slice(ends[i] - a["sizes"][i], ends[i])
             mine = a["split_of"] == i
             splits = tuple(zip(a["split_day"][mine].tolist(), a["split_ratio"][mine].tolist()))
-            raws[symbol] = Raw(symbol, a["days"][part], a["close"][part], a["adj"][part], a["volume"][part], splits)
+            last_trade = a["last_trade"][i].item()
+            raws[symbol] = Raw(symbol, a["days"][part], a["close"][part], a["adj"][part], a["volume"][part], splits,
+                               last_trade if last_trade >= 0 else None)
             kinds[symbol] = a["kinds"][i].item() or None
     return list(raws.values()), kinds
 

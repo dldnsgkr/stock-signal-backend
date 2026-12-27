@@ -32,8 +32,8 @@ function pipelineOkDates(market: string): Set<string> {
 }
 
 /**
- * 두 날짜 사이의 영업일(주말 제외)을 시작일 다음날부터 끝일까지 훑어,
- * 파이프라인이 성공한 날(excused)과 그렇지 않은 날(missed)로 나눠 센다.
+ * 시작일 다음날부터 끝일까지 훑어, 파이프라인이 성공한 날(excused)과 그렇지 않은 영업일(missed)을 센다.
+ * 성공한 날은 토요일도 센다 — 금요일이 휴장이면 미국은 토요일 실행이 건너뛰고, 다음 시그널은 화요일에 나온다.
  */
 function businessDaysBetween(from: Date, to: Date, okDates: Set<string> = new Set()): { missed: number; excused: number } {
   let missed = 0;
@@ -45,15 +45,14 @@ function businessDaysBetween(from: Date, to: Date, okDates: Set<string> = new Se
   while (d < end) {
     d.setUTCDate(d.getUTCDate() + 1);
     const wd = d.getUTCDay();
-    if (wd === 0 || wd === 6) continue;
     if (okDates.has(ymd(d))) excused++;
-    else missed++;
+    else if (wd !== 0 && wd !== 6) missed++;
   }
   return { missed, excused };
 }
 
 @Injectable()
-class HealthCheckRunner {
+export class HealthCheckRunner {
   private readonly logger = new Logger('HealthCheck');
 
   constructor(
@@ -80,7 +79,7 @@ class HealthCheckRunner {
         // 휴장일(파이프라인은 성공했는데 새 세션이 없던 날)은 미실행으로 세지 않는다 —
         // 연휴(12-31~1-1, 설·추석)마다 '연속 미실행' 오경보가 나면 진짜 경보까지 무시하게 된다.
         const { missed: days, excused } = businessDaysBetween(lastRun.executedAt, now, pipelineOkDates(market));
-        if (excused > 0) this.logger.log(`${market} 휴장으로 판단한 영업일 ${excused}일 (파이프라인 성공·새 세션 없음)`);
+        if (excused > 0) this.logger.log(`${market} 휴장으로 판단한 실행 ${excused}번 (파이프라인 성공·새 세션 없음)`);
         if (days >= STREAK_ALERT_DAYS) {
           const sev = days >= 5 ? '🚨 심각' : days >= 3 ? '⚠️ 지속' : '주의';
           await this.alert.send({
@@ -155,7 +154,9 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error('[HealthCheck] 실행 오류:', e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    console.error('[HealthCheck] 실행 오류:', e);
+    process.exit(1);
+  });
+}

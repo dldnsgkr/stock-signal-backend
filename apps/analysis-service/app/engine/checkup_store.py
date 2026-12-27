@@ -49,7 +49,7 @@ async def run(db: AsyncSession, market: str) -> dict:
     """이번 실행에서 받은 시세로 마지막 거래일을 점검하고 저장한다. notes 는 운영 알림으로 갈 말만 담는다"""
     raws, kinds = run_cache.load_prices(market)
     panel = build_panel(market, raws)
-    session = _date(panel.days[-1])
+    session = _date(max(panel.days[-1], panel.last_open))       # 시세가 오지 않은 거래일은 그날의 보류로 남긴다
 
     stocks = {r.symbol: r for r in await _rows(db, """
         SELECT s.id, s.symbol, s.name, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
@@ -63,6 +63,8 @@ async def run(db: AsyncSession, market: str) -> dict:
     fins, alerts = await _kr_financials(db) if market == "KR" else (None, [])
     if market == "KR" and listing is None:
         alerts += _listing_age(stocks.values(), session)
+    if sum(r.last_trade is None for r in raws) > len(raws) / 2:
+        alerts.append("마지막 체결일을 모르는 종목이 절반 넘음(장중에 돌렸으면 정상) — 시세가 한 줄도 오지 않은 거래일을 휴장일로 읽을 수 있음")
 
     last_ok = await _last_ok(db, market)
     result = evaluate(panel, common, shares, listing, fins, Before(

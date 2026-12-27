@@ -101,7 +101,8 @@ async def add_stocks(db, market, raws):
 
 def cut(raws, last):
     """last 번째 거래일까지만 받은 것처럼"""
-    return [r._replace(days=r.days[:last + 1], close=r.close[:last + 1], adj=r.adj[:last + 1], volume=r.volume[:last + 1]) for r in raws]
+    return [r._replace(days=r.days[:last + 1], close=r.close[:last + 1], adj=r.adj[:last + 1], volume=r.volume[:last + 1],
+                       last_trade=int(DAYS[last]) if r.last_trade is None else r.last_trade) for r in raws]
 
 
 async def run(db, market, raws, last=TODAY, listing=True, shares=1e6):
@@ -166,6 +167,27 @@ async def test_ok_day_is_not_downgraded_by_a_later_hold(db):
     assert (await run(db, "US", raws))["status"] == "HELD"
     assert await one(db, "SELECT status, eligible_count, note FROM check_runs") == ("OK", 12, None)
     assert await one(db, "SELECT count(*) FROM stock_checks") == (12,)
+
+
+@in_db
+async def test_a_trading_day_without_bars_is_held_under_its_own_date(db):
+    """장이 열렸는데 시세가 오지 않은 날. 앞 거래일을 또 정상이라고 하지 않고 그날을 보류로 남긴다"""
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    await run(db, "US", raws, TODAY - 1)
+    held = await run(db, "US", [r._replace(last_trade=int(DAYS[TODAY])) for r in raws], TODAY - 1)
+    assert (held["status"], held["session"], held["not_ok_streak"]) == ("HELD", as_date(TODAY).isoformat(), 1)
+    assert await rows(db, "SELECT session_date, status FROM check_runs ORDER BY 1") == [(as_date(TODAY - 1), "OK"), (as_date(TODAY), "HELD")]
+
+
+@in_db
+async def test_tells_when_the_last_trade_days_stop_coming(db):
+    """야후나 yfinance 의 형식이 바뀌어 체결일이 오지 않으면, 시세가 한 줄도 오지 않은 거래일을 휴장일로 읽게 된다"""
+    raws = crowd("US")
+    await add_stocks(db, "US", raws)
+    for unknown, told in ((6, False), (7, True)):
+        result = await run(db, "US", [r._replace(last_trade=-1) if i < unknown else r for i, r in enumerate(raws)])
+        assert result["status"] == "OK" and any("체결일" in n for n in result["notes"]) is told
 
 
 # ── 새로 생긴 이유 ──────────────────────────────────────────
