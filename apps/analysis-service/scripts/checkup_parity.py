@@ -88,6 +88,9 @@ def main() -> int:
     index = {s: j for j, s in enumerate(panel.symbols)}
     ours = {s for s, j in index.items() if result.status[j] == "OK"}
     theirs = {s for s, r in want.items() if r["eligible"] == "True"}
+    # 가격이 의심스러워 뺀 종목. 시험에는 없던 자료 검사라 따로 센다(순위에는 그대로 들어가 다른 종목의 답은 같다)
+    aside = {s for s in theirs if s in index and result.status[index[s]] == "PRICE_CHECK"}
+    theirs -= aside
     lines = []
     lines += [f"{s}: 새 코드만 대상" for s in sorted(ours - theirs)]
     lines += [f"{s}: 시험 코드만 대상 (새 코드 {result.status[index[s]] if s in index else '시세 없음'})" for s in sorted(theirs - ours)]
@@ -119,10 +122,10 @@ def main() -> int:
     print(f"{market} {EPOCH + timedelta(days=result.session)} · 시세 {len(panel.symbols)}종목 {len(panel.days)}거래일 · "
           f"대상 새 코드 {len(ours)} / 시험 {len(theirs)} · 등급 다름 {grade} · 항목 다름 {item}"
           + (f" ('아님' 이 '모름' 으로 바뀐 것 {old})" if old else ""))
-    print("보류 사유", result.hold or "없음", "| 알릴 말", result.notes or "없음")
+    print("보류 사유", result.hold or "없음", "| 알릴 말", result.notes or "없음", "| 가격 확인으로 뺀 대상", sorted(aside) or "없음")
     print("값의 가장 큰 차이", {k: f"{g:.1e} {s}" for k, (g, s) in worst.items() if s})
     print("\n".join(lines[:60]) or "다른 종목 없음")
-    return 1 if lines or result.hold else 0
+    return 1 if lines or result.hold or len(aside) > len(theirs) / 200 else 0
 
 
 if __name__ == "__main__":

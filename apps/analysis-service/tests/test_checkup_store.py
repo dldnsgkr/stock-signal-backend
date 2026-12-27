@@ -331,6 +331,24 @@ async def test_outcomes_scored_after_sixty_one_sessions(db):
     assert float((await one(db, get, i=1, d=as_date(YEAR_END)))[1]) == -0.35
 
 
+@in_db
+async def test_outcome_waits_while_the_price_is_doubted(db):
+    """그 사이에 한 병합을 야후가 앞 가격에 반영하지 않았다 — 그대로 매기면 반토막 난 종목이 열 배가 된 것으로 남는다"""
+    good = stock("MRGD", closes=np.where(np.arange(len(DAYS)) > YEAR_END + 30, 50.0, 100.0))
+    old = np.arange(len(DAYS)) < YEAR_END + 31
+    bad = good._replace(close=good.close / np.where(old, 20, 1), adj=good.adj / np.where(old, 20, 1), volume=good.volume * np.where(old, 20, 1))
+    others = crowd("US", 50)
+    await add_stocks(db, "US", [good, *others])
+    await run(db, "US", [bad, *others], YEAR_END)
+    await run(db, "US", [bad, *others], YEAR_END + 1)
+    await run(db, "US", [bad, *others], YEAR_END + 61)
+    get = "SELECT scored_at IS NOT NULL, round(min_ret_60, 2) FROM check_outcomes WHERE stock_id = :i AND session_date = :d"
+    assert await one(db, get, i=1, d=as_date(YEAR_END)) == (False, None)
+    assert (await one(db, get, i=2, d=as_date(YEAR_END)))[0]                  # 다른 종목은 제날에 매긴다
+    await run(db, "US", [good, *others], YEAR_END + 62)
+    assert await one(db, get, i=1, d=as_date(YEAR_END)) == (True, Decimal("-0.50"))
+
+
 # ── 사실 ────────────────────────────────────────────────────
 @in_db
 async def test_numbers_behind_each_reason_are_saved(db):
@@ -482,6 +500,23 @@ async def test_price_check_hides_the_price_but_not_the_financials(db):
         assert await one(db, "SELECT count(*) FROM stock_checks WHERE stock_id = 1") == (1,)
     assert (await run(db, "KR", raws))["eligible"] == 100                                               # 다시 견줘 맞으면 풀린다
     assert await one(db, "SELECT status, session_date FROM stock_facts WHERE stock_id = 1") == ("OK", as_date(TODAY))
+
+
+@in_db
+async def test_us_missed_split_hides_the_price_until_yahoo_repairs_it(db):
+    """병합이 앞 가격에 반영되지 않은 종목. 야후의 PER·PBR 도 주식 수와 가격에서 나온 값이라 함께 비운다"""
+    good, half = stock("MRGD"), TODAY - 10
+    bad = good._replace(close=np.r_[good.close[:half] / 20, good.close[half:]], adj=np.r_[good.adj[:half] / 20, good.adj[half:]],
+                        volume=np.r_[good.volume[:half] * 20, good.volume[half:]])
+    others = crowd("US", 50)
+    await add_stocks(db, "US", [good, *others])
+    await db.execute(text("INSERT INTO financial_metrics (stock_id, period_type, period_end, net_income, debt_ratio, pbr, per) VALUES (1, 'annual', '2026-09-30', 5e6, 0.4, 1.5, 12)"))
+    get = """SELECT status, num_nonnulls(session_date, close, change_pct, turnover20, ret20, from_high, vol20, ret_year, volume_ratio, market_cap, pbr, per),
+                    net_income_ttm, debt_ratio FROM stock_facts WHERE stock_id = 1"""
+    assert (await run(db, "US", [bad, *others], TODAY - 1))["eligible"] == 50
+    assert await one(db, get) == ("PRICE_CHECK", 0, 5_000_000, Decimal("0.4"))
+    assert (await run(db, "US", [good, *others]))["eligible"] == 51                    # 앞 가격이 고쳐져 오면 그날부터 다시 점검한다
+    assert await one(db, "SELECT status, session_date, pbr, per FROM stock_facts WHERE stock_id = 1") == ("OK", as_date(TODAY), Decimal("1.5"), Decimal("12"))
 
 
 @in_db

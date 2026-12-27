@@ -30,6 +30,7 @@ YEAR = 252
 NEW_SESSIONS = 245                         # 첫 거래일부터 이만큼이 안 됐으면 '상장 1년 미만'
 KNOWN_BEFORE_DAYS = 30                     # 이보다 앞서 알던 종목이면 첫 가격은 상장한 날이 아니다. 새로 상장한 종목은 29일 앞이 가장 일렀다
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
+SPLIT_NEAR = 10                            # 미국: 분할 기록과 가격이 바뀐 날이 이만큼 어긋나도 같은 일로 본다
 HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
 # 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
@@ -39,6 +40,7 @@ MAX_MISSING = 0.05                         # 마지막으로 정상이던 날 �
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
+MERGE_VOLUME = 10                          # 10년 동안 반영되지 않은 병합은 거의 9배 이하, 병합 곁의 진짜 급등은 모두 230배 이상이었다
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
 EPOCH = date(1970, 1, 1)
@@ -149,7 +151,7 @@ def _fix_us(q: float, day: int, splits) -> float | None:
     """2배 이상·절반 이하 움직임 가운데 분할 기록과 맞는 것. 기록이 없으면 진짜 급등락이다.
     v1 은 정수 비율에 가까워도 고쳤는데 거의 모두 진짜 급락을 지운 것이었다(10년 466건, 그날 거래대금이 평소의 637배)"""
     for d, x in splits:
-        if abs(d - day) <= 10 and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
+        if abs(d - day) <= SPLIT_NEAR and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
             return min((x, 1 / x), key=lambda k: abs(np.log(q * k)))
     return None
 
@@ -357,6 +359,22 @@ def listing_is_current(p: Panel, common: np.ndarray, listing: dict[str, Listed])
     return same.size > 0 and same.mean() >= LISTING_FRESH
 
 
+def _merge_missed(p: Panel) -> np.ndarray:
+    """야후가 병합(여러 주를 한 주로 합침)을 앞 가격에 반영하지 않은 종목. 그대로 두면 '20일 동안 +1,316%' 같은 거짓을 보여 준다(2026-12 의 CAN).
+    1년 안에 값이 두 배 넘게 뛰었는데 거래된 주식 수는 평소보다 준 날이 있는지 본다. 진짜로 뛴 날에는 몇 배로 는다(10년 동안 2,132번 가운데 1,811번이 5배 넘음).
+    곁에 병합 기록이 있고 그 비율이 움직임의 절반 넘게 설명하면 MERGE_VOLUME 배까지 본다. 병합한 날 거래가 함께 는 종목이 있다"""
+    start = len(p.days) - YEAR
+    out = np.zeros(len(p.symbols), bool)
+    for i, j in zip(*np.where(p.ret[start:] >= 1)):
+        t = start + i
+        jump = np.log1p(p.ret[t, j])
+        recorded = any(abs(d - p.days[t]) <= SPLIT_NEAR and abs(jump + np.log(x)) < jump / 2 for d, x in p.splits[j])
+        before = p.volume[:t, j][p.present[:t, j]]
+        if len(before) >= MIN_SESSIONS and p.volume[t, j] < np.median(before[-20:]) * (MERGE_VOLUME if recorded else 1):
+            out[j] = True
+    return out
+
+
 def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
              listing: dict[str, Listed] | None, status: list[str], before: Before) -> tuple[list[str], list[str]]:
     """그날 자료를 믿을 수 있는가 (spec 7.3). 한 종목만 어긋나면 status 를 PRICE_CHECK 로 바꾼다"""
@@ -385,7 +403,9 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
         hold.append("대상 종목이 하나도 없음")
     elif before.usual_count and eligible.sum() < MIN_OF_USUAL * before.usual_count:
         hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {before.usual_count:,.0f}개)")
-    if p.market != "KR":
+    if p.market != "KR":                                    # 견줄 거래소 기준가가 없어 가격의 모양으로 본다
+        for j in np.where(_merge_missed(p))[0]:
+            status[j] = "PRICE_CHECK"
         return hold, notes
     if listing is None:
         notes.append("거래소 목록이 없거나 다른 날의 것이라 비교하지 않음")
