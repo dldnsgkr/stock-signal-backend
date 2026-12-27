@@ -52,7 +52,7 @@ async def run(db: AsyncSession, market: str) -> dict:
     session = _date(max(panel.days[-1], panel.last_open))       # 시세가 오지 않은 거래일은 그날의 보류로 남긴다
 
     stocks = {r.symbol: r for r in await _rows(db, """
-        SELECT s.id, s.symbol, s.name, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
+        SELECT s.id, s.symbol, s.name, s.created_at, f.session_date, f.status, f.shares, f.shares_date FROM stocks s
         JOIN markets m ON m.id = s.market_id LEFT JOIN stock_facts f ON f.stock_id = s.id
         WHERE m.code = :market AND s.is_active""", market=market)}
     panel_stocks = [stocks.get(symbol) for symbol in panel.symbols]
@@ -70,7 +70,8 @@ async def run(db: AsyncSession, market: str) -> dict:
     result = evaluate(panel, common, shares, listing, fins, Before(
         priced=[s.symbol for s in stocks.values() if s.session_date == last_ok] if last_ok else await _priced_on(db, market, _date(panel.days[-2])),
         usual_count=await _usual_count(db, market, session),
-        doubted=[s.symbol for s in stocks.values() if s.status == "PRICE_CHECK"]))
+        doubted=[s.symbol for s in stocks.values() if s.status == "PRICE_CHECK"],
+        seen={s.symbol: (s.created_at.date() - EPOCH).days for s in stocks.values()}))
     hold = list(result.hold)
     if last_ok and session < last_ok:
         hold.append(f"이미 점검한 {last_ok} 보다 앞선 시세만 있음")
@@ -81,7 +82,7 @@ async def run(db: AsyncSession, market: str) -> dict:
         await _save_checks(db, market, session, run_id, panel, result, panel_stocks)
         await _save_facts(db, market, session, panel, result, panel_stocks, stocks, listing)
         await _copy_month_end(db, market, session)
-        await _score(db, market, panel)
+        await _score(db, market, panel, result.status)
     streak = await not_ok_streak(db, market)
     await db.commit()
     return {"status": "HELD" if hold else "OK", "session": session.isoformat(), "eligible": eligible,
@@ -230,6 +231,7 @@ async def _save_facts(db, market: str, session: date, panel: Panel, result: Resu
             "listed_on": None if f["listed_on"] is None else _date(f["listed_on"]),
             "shares": own_shares, "shares_date": session if own_shares else None,
             **(_kr_ratios(f) if market == "KR" else _us_ratios(us.get(stock.id))),
+            **({"pbr": None, "per": None} if doubted else {}),      # 미국 것은 야후가 그 가격으로 셈해 준 값이라 따로 비운다
         })
     kept = ("stock_id", "shares", "shares_date")
     updates = ", ".join(f"{c} = excluded.{c}" for c in FACT_COLUMNS if c not in kept)
@@ -271,9 +273,10 @@ async def _copy_month_end(db, market: str, session: date) -> None:
         WHERE c.market = :market AND c.session_date = :previous ON CONFLICT DO NOTHING"""), {"market": market, "previous": previous})
 
 
-async def _score(db, market: str, panel: Panel) -> None:
-    """산 날부터 60거래일이 지난 결과를 시험과 같은 방법으로 채점한다. 한 번 매긴 성적은 바꾸지 않는다"""
-    column = {symbol: j for j, symbol in enumerate(panel.symbols)}
+async def _score(db, market: str, panel: Panel, status: list[str]) -> None:
+    """산 날부터 60거래일이 지난 결과를 시험과 같은 방법으로 채점한다. 한 번 매긴 성적은 바꾸지 않으므로,
+    가격을 확인 중인 종목은 맞는 가격이 올 때까지 미룬다"""
+    column = {symbol: j for j, symbol in enumerate(panel.symbols) if status[j] != "PRICE_CHECK"}
     scored = []
     for r in await _rows(db, """
             SELECT o.stock_id, o.session_date, s.symbol FROM check_outcomes o JOIN stocks s ON s.id = o.stock_id

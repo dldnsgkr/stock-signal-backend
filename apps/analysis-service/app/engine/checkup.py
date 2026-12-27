@@ -12,7 +12,7 @@ check_v2 는 미국 가격 정리만 다르다 — 분할 기록이 있을 때�
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Collection, NamedTuple, Sequence
+from typing import Collection, Mapping, NamedTuple, Sequence
 
 import numpy as np
 
@@ -28,7 +28,9 @@ MIN_TURNOVER = {"KR": 1e9, "US": 5e6}      # 최근 20거래일 평균 거래대
 MIN_SESSIONS = 20                          # 첫 거래일부터 이만큼 지나야 대상
 YEAR = 252
 NEW_SESSIONS = 245                         # 첫 거래일부터 이만큼이 안 됐으면 '상장 1년 미만'
+KNOWN_BEFORE_DAYS = 30                     # 이보다 앞서 알던 종목이면 첫 가격은 상장한 날이 아니다. 새로 상장한 종목은 29일 앞이 가장 일렀다
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
+SPLIT_NEAR = 10                            # 미국: 분할 기록과 가격이 바뀐 날이 이만큼 어긋나도 같은 일로 본다
 HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
 # 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
@@ -38,6 +40,7 @@ MAX_MISSING = 0.05                         # 마지막으로 정상이던 날 �
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
+SPLIT_VOLUME = 10                          # 10년 동안 잘못 반영된 병합은 거의 9배 이하, 병합 곁의 진짜 급등은 230배, 급락은 45배 이상이었다
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
 EPOCH = date(1970, 1, 1)
@@ -66,6 +69,7 @@ class Before(NamedTuple):
     priced: Collection[str] = ()       # 마지막으로 정상이던 날 시세가 있던 종목
     usual_count: float | None = None   # 최근 정상이던 날들의 대상 종목 수
     doubted: Collection[str] = ()      # 가격 확인 중이던 종목
+    seen: Mapping[str, int] = {}       # 우리 종목 목록에 처음 들어온 날(1970-01-01 부터의 일수)
 
 
 @dataclass
@@ -147,7 +151,7 @@ def _fix_us(q: float, day: int, splits) -> float | None:
     """2배 이상·절반 이하 움직임 가운데 분할 기록과 맞는 것. 기록이 없으면 진짜 급등락이다.
     v1 은 정수 비율에 가까워도 고쳤는데 거의 모두 진짜 급락을 지운 것이었다(10년 466건, 그날 거래대금이 평소의 637배)"""
     for d, x in splits:
-        if abs(d - day) <= 10 and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
+        if abs(d - day) <= SPLIT_NEAR and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
             return min((x, 1 / x), key=lambda k: abs(np.log(q * k)))
     return None
 
@@ -291,8 +295,10 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
     vol_rank = rank(volatility)
     grade = np.where(eligible, np.minimum((np.nan_to_num(vol_rank) * 5 - 1e-9).astype(int), 4) + 1, 0)
     everyone = np.ones(N, bool)
+    # 야후가 지난 기록을 잃은 종목(2026-07-16 의 KB발해인프라, MSGS …)은 첫 가격이 상장한 날이 아니다
+    cut = p.days[p.first] - np.array([before.seen.get(s, np.inf) for s in p.symbols]) > KNOWN_BEFORE_DAYS
     hit = {"VOLATILE": vol_rank > .8, "SPIKE": ret20 >= .3, "PLUNGE": ret20 <= -.2, "HALF": from_high <= -.5, "NEW": age < NEW_SESSIONS}
-    known = dict.fromkeys(hit, everyone)
+    known = dict.fromkeys(hit, everyone) | {"HALF": age >= YEAR - 1, "NEW": ~cut | (age >= NEW_SESSIONS)}
 
     net_income, equity, total_equity, assets, income_end, period_end, growth, trend, volume_ratio = (blank.copy() for _ in range(9))
     two_years = np.zeros(N, bool)
@@ -332,7 +338,7 @@ def evaluate(panel: Panel, common: np.ndarray, shares: np.ndarray,
         loss_two_years=two_years & np.array(out),
         facts={"close": p.close[t], "change_pct": np.where(age >= 1, change, np.nan), "turnover20": turnover20,
                "ret20": ret20, "from_high": from_high, "vol20": volatility, "ret_year": trend, "volume_ratio": volume_ratio,
-               "share_growth": growth, "listed_on": np.where(age < NEW_SESSIONS, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
+               "share_growth": growth, "listed_on": np.where((age < NEW_SESSIONS) & ~cut, p.days[p.first], np.nan), "market_cap": shares * p.close[t],
                "equity": equity, "total_equity": total_equity, "net_income_ttm": net_income,
                "assets": assets, "income_period_end": income_end, "fin_period_end": period_end},
         hold=hold, notes=notes)
@@ -351,6 +357,24 @@ def listing_is_current(p: Panel, common: np.ndarray, listing: dict[str, Listed])
     장 전 목록, 며칠 묵은 목록, 코스피나 코스닥 한쪽만 온 목록이 여기서 걸러진다"""
     same = _base_gap(p, listing)[_liquid(p, common)] < LISTING_SAME
     return same.size > 0 and same.mean() >= LISTING_FRESH
+
+
+def _split_mismatch(p: Panel) -> np.ndarray:
+    """야후가 병합(여러 주를 한 주로 합침)을 앞 가격에 반영하지 않은 종목. 그대로 두면 '20일 동안 +1,316%' 같은 거짓을 보여 준다(2026-12 의 CAN).
+    1년 안에 값이 두 배 넘게 뛰었는데 거래된 주식 수는 평소보다 준 날이 있는지 본다. 진짜로 뛴 날에는 몇 배로 는다(10년 동안 2,132번 가운데 1,811번이 5배 넘음).
+    곁에 분할·병합 기록이 있고 그 비율이 움직임의 절반 넘게 설명하면 SPLIT_VOLUME 배까지, 떨어진 날도 본다 — 병합한 날 거래가 함께 는 종목도 있고,
+    앞 가격만 고쳐지고 실제 가격은 그대로라 하루 −99% 로 보이는 종목도 있다(2026-12-18 의 BFLR). 기록이 없으면 급락은 진짜다"""
+    start = len(p.days) - YEAR
+    out = np.zeros(len(p.symbols), bool)
+    for i, j in zip(*np.where((p.ret[start:] >= 1) | (p.ret[start:] <= -.5))):
+        t = start + i
+        move = np.log1p(p.ret[t, j])
+        recorded = any(abs(d - p.days[t]) <= SPLIT_NEAR and min(abs(move + np.log(x)), abs(move - np.log(x))) < abs(move) / 2 for d, x in p.splits[j])
+        limit = SPLIT_VOLUME if recorded else 1 if move > 0 else 0
+        before = p.volume[:t, j][p.present[:t, j]]
+        if len(before) >= MIN_SESSIONS and p.volume[t, j] < np.median(before[-20:]) * limit:
+            out[j] = True
+    return out
 
 
 def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
@@ -381,7 +405,9 @@ def _inspect(p: Panel, common: np.ndarray, eligible: np.ndarray,
         hold.append("대상 종목이 하나도 없음")
     elif before.usual_count and eligible.sum() < MIN_OF_USUAL * before.usual_count:
         hold.append(f"대상 종목이 {int(eligible.sum()):,}개뿐(보통 {before.usual_count:,.0f}개)")
-    if p.market != "KR":
+    if p.market != "KR":                                    # 견줄 거래소 기준가가 없어 가격의 모양으로 본다
+        for j in np.where(_split_mismatch(p))[0]:
+            status[j] = "PRICE_CHECK"
         return hold, notes
     if listing is None:
         notes.append("거래소 목록이 없거나 다른 날의 것이라 비교하지 않음")

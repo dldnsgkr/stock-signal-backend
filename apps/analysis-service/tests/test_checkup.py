@@ -198,16 +198,23 @@ def test_half_boundary(last, hit):
     assert ("HALF" in r.reasons[j]) is hit
 
 
-def test_half_needs_252_sessions():
-    slide = np.linspace(100, 40, 251)
-    r, j = check("KR", raw("000010.KS", closes=slide))
-    assert "HALF" not in r.reasons[j] and "HALF" not in r.unknown[j]
+@pytest.mark.parametrize("n,known", [(251, False), (252, True)])
+def test_half_is_unknown_without_a_years_high(n, known):   # '해당 없음' 이라고 하면, 상장 뒤 80% 빠진 종목을 두고 반토막이 아니라고 말하게 된다
+    r, j = check("KR", raw("000010.KS", closes=np.linspace(100, 45, n)))
+    assert ("HALF" in r.reasons[j], "HALF" in r.unknown[j]) == (known, not known)
 
 
 @pytest.mark.parametrize("n,hit", [(245, True), (246, False)])
 def test_new_boundary(n, hit):   # 첫 거래일부터 센 거래일 수 = n - 1
     r, j = check("KR", raw("000010.KS", n=n))
     assert ("NEW" in r.reasons[j]) is hit
+
+
+@pytest.mark.parametrize("ago,cut", [(31, True), (30, False)])
+def test_listing_day_is_unknown_when_we_knew_the_stock_before_its_first_price(ago, cut):   # 야후가 지난 기록을 잃은 종목(2026-07-16: KB발해인프라, MSGS …)
+    r, j = check("KR", raw("000010.KS", n=100), before=Before(seen={"000010.KS": int(DAYS[-100]) - ago}))
+    assert ("NEW" in r.reasons[j], "NEW" in r.unknown[j]) == (not cut, cut)
+    assert np.isnan(r.facts["listed_on"][j]) == cut
 
 
 @pytest.mark.parametrize("times,hit", [(3.0, True), (2.99, False)])
@@ -494,6 +501,70 @@ def test_ex_rights_day_yahoo_missed_is_price_check():
     listing = listing_for(raws) | {raws[7].symbol: Listed(1e6, raws[7].close[-2] * .9)}
     panel, r = run("KR", raws, listing=listing)
     assert [panel.symbols[j] for j, s in enumerate(r.status) if s == "PRICE_CHECK"] == [raws[7].symbol]
+
+
+def merged(ago=10, times=20.0, traded=0.1, before=N, **kw):
+    """ago 거래일 전에 times 주를 한 주로 합쳤는데 앞 가격이 그대로인 종목. 거래된 주식 수는 앞의 traded 배가 된다"""
+    c, v = np.full(N, 100.0), np.full(N, 1e8)
+    c[-ago - 1:] *= times; v[-ago - 1:] *= traded
+    return raw("MRGD", closes=c[-(ago + 1) - before:], volume=v[-(ago + 1) - before:], **kw)
+
+
+@pytest.mark.parametrize("traded,status", [(0.99, "PRICE_CHECK"), (1.0, "OK"), (50.0, "OK")])   # 진짜로 두 배가 오르는 날에는 거래가 몇 배로 는다
+def test_us_reverse_split_yahoo_missed_is_price_check(traded, status):
+    r, j = check("US", merged(traded=traded))
+    assert r.status[j] == status and not r.hold
+    assert ("SPIKE" in r.reasons[j]) is (status == "OK")
+
+
+MERGED_ON = int(DAYS[-11])
+
+
+def test_us_recorded_reverse_split_is_repaired_when_it_fits():
+    r, j = check("US", merged(times=20 * 1.05, splits=[(MERGED_ON, 1 / 20)]))
+    assert r.status[j] == "OK" and "SPIKE" not in r.reasons[j]
+
+
+# 기록이 있어도 그날의 진짜 움직임이 크면 앞 가격을 맞춰 고칠 수 없다. 병합한 날 거래까지 는 종목도 있다(2026-11-17 의 NCT)
+@pytest.mark.parametrize("real,traded,ago,status", [
+    (1.23, 0.4, 0, "PRICE_CHECK"), (1.6, 9.9, 0, "PRICE_CHECK"), (0.7, 9.9, 0, "PRICE_CHECK"), (1.6, 9.9, 10, "PRICE_CHECK"),
+    (1.6, 10.0, 0, "OK"),           # 병합 뒤에 정말로 뛴 날에는 거래가 수백 배로 는다
+    (1.6, 9.9, 11, "OK"),           # 기록이 멀리 있으면 상관없는 일이다
+    (0.2, 9.9, 0, "OK"),            # 20대 1 병합인데 4배만 뛰었다 — 병합으로는 설명되지 않는다
+])
+def test_us_recorded_reverse_split_that_does_not_fit_is_price_check(real, traded, ago, status):
+    r, j = check("US", merged(times=20 * real, traded=traded, splits=[(MERGED_ON - ago, 1 / 20)]))
+    assert r.status[j] == status and not r.hold
+
+
+@pytest.mark.parametrize("traded,recorded,status", [(9.9, True, "PRICE_CHECK"), (10.0, True, "OK"), (0.5, False, "OK")])
+def test_us_reverse_split_in_the_past_prices_only_is_price_check(traded, recorded, status):
+    """기록과 앞 가격에는 100대 1 병합이 들어갔는데 실제 가격은 그대로다 — 하루 −99% 로 보인다(2026-12-18 의 BFLR). 기록이 없으면 진짜 폭락이다"""
+    r, j = check("US", merged(times=0.008, traded=traded, splits=[(MERGED_ON, 1 / 100)] if recorded else []))
+    assert r.status[j] == status and not r.hold
+
+
+@pytest.mark.parametrize("ago,status", [(251, "PRICE_CHECK"), (252, "OK")])
+def test_us_missed_split_matters_only_inside_the_year_we_look_at(ago, status):
+    assert (lambda r, j: r.status[j])(*check("US", merged(ago=ago, before=30))) == status
+
+
+@pytest.mark.parametrize("before,status", [(20, "PRICE_CHECK"), (19, "OK")])
+def test_us_doubling_right_after_listing_is_not_doubted(before, status):       # 상장 첫 주에는 거래가 줄면서도 두 배가 뛴다
+    assert (lambda r, j: r.status[j])(*check("US", merged(ago=40, before=before))) == status
+
+
+def test_us_quiet_stock_with_a_missed_split_hides_its_price_too():
+    """거래가 적어 등급이 없는 종목도 가격과 등락은 보여 준다 — '20일 동안 +1,316%' 같은 거짓을 막는다"""
+    quiet = merged(); quiet = quiet._replace(volume=quiet.volume / 1e6)
+    r, j = check("US", quiet)
+    assert r.status[j] == "PRICE_CHECK" and not r.hold
+
+
+def test_kr_does_not_use_the_us_rule():
+    """한국은 하루 30% 를 넘게 못 움직여 이런 날은 앞 가격을 고쳐 쓴다"""
+    s = merged(); r, j = check("KR", s._replace(symbol="000010.KS"))
+    assert r.status[j] == "OK"
 
 
 # ── 출시 뒤 채점 ────────────────────────────────────────────
