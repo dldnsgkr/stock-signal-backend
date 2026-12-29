@@ -2,8 +2,10 @@
 # Redis(서비스 컨테이너) + analysis(FastAPI) + worker(NestJS) 를 띄우고
 # Bull 큐에 run-pipeline 잡 하나를 넣고 완주를 기다린다. DB 는 Neon.
 #
-# 필요 secrets: NEON_DATABASE_URL (필수), KRX_ID/KRX_PW (KR 수급),
+# 필요 secrets: NEON_DATABASE_URL (필수),
 #               VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY/VAPID_SUBJECT (웹푸시 — 없으면 푸시만 비활성)
+# KRX 계정(KRX_ID/KRX_PW)은 넘기지 않는다(2026-12-28). 거래소가 12-24 에 사이트를 고친 뒤 pykrx 의 로그인이
+# 거절되는데, pykrx 는 요청마다 다시 로그인을 시도해(한 실행에 31번) 계정이 잠길 수 있다. 수급은 로그인 없이도 온다.
 name: pipeline
 # 제목에 시장·작업을 넣는다 — healthcheck 가 '그날 전체 파이프라인이 성공했는가' 를 이 제목으로
 # 찾고(휴장일 판정), 관리자 화면 실행 이력도 여기서 시장을 읽는다. 형식을 바꾸면 둘 다 볼 것.
@@ -106,8 +108,6 @@ jobs:
       MARKET: ${{ needs.guard.outputs.market }}
       REDIS_URL: redis://localhost:6379
       ANALYSIS_SERVICE_URL: http://localhost:8000
-      KRX_ID: ${{ secrets.KRX_ID }}
-      KRX_PW: ${{ secrets.KRX_PW }}
       SEC_CONTACT: ${{ secrets.SEC_CONTACT }}   # SEC 가 요구하는 연락처. 없으면 미국 종목 목록을 갱신하지 못한다(기존 목록으로 계속)
       VAPID_PUBLIC_KEY: ${{ secrets.VAPID_PUBLIC_KEY }}
       VAPID_PRIVATE_KEY: ${{ secrets.VAPID_PRIVATE_KEY }}
