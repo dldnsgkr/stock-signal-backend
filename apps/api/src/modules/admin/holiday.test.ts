@@ -9,7 +9,7 @@ import { PipelineProcessor } from './worker.processor';
 // update 만은 진짜 Bull 의 것을 쓴다. 넘긴 값을 더하는 것이 아니라 자료를 통째로 바꾼다
 const { update } = require('bull/lib/job').prototype;
 const quiet = { log() {}, warn() {}, error() {} };
-const COLLECT = ['목록', '가격', '뉴스', '재무', '거시', '수급'];
+const COLLECT = ['목록', '가격', '뉴스', '재무', '거시'];
 const ACTIVE: Record<string, number> = { KR: 2768, US: 7749 };
 const CHECKED = { status: 'OK', session: '2026-12-24', eligible: 859, hold: [], notes: [], not_ok_streak: 0, watch_alerts: [] };
 
@@ -18,7 +18,7 @@ type Day = [date: string, n: number];
 
 /**
  * 가짜 큐와 DB 로 저녁 실행을 한 번 돌린다. days 는 시세가 있는 날(최신순), lastRun 은 직전 시그널 실행, checkup 은 점검의 답.
- * 자료를 다 받은 뒤에 한 일과 어떻게 끝났는지를 돌려준다
+ * 자료를 다 받은 뒤에 한 일과 어떻게 끝났는지를 돌려준다. 받지 않기로 한 자료를 받으려 하면 그 큐가 없어 오류로 끝난다
  */
 async function run(market: string, now: string, days: Day[], lastRun: string, { data = { skipIfSessionScored: true } as object, checkup = CHECKED as object } = {}) {
   const steps: string[] = [];
@@ -32,7 +32,7 @@ async function run(market: string, now: string, days: Day[], lastRun: string, { 
     config: { get: (_: string, fallback: string) => fallback },
     alert: { send: async ({ title }: { title: string }) => { steps.push(`알림: ${title}`); return true; } },
     stockListQueue: queue('목록'), pricesQueue: queue('가격'), newsQueue: queue('뉴스'), financialsQueue: queue('재무'),
-    macroQueue: queue('거시'), investorFlowQueue: queue('수급'), recsQueue: queue('시그널'), sellSignalQueue: queue('매도'),
+    macroQueue: queue('거시'), recsQueue: queue('시그널'), sellSignalQueue: queue('매도'),
     prisma: {
       // 날짜를 주면 그날의 종목 수를, 아니면 시세가 있는 가장 늦은 날을 돌려준다
       $queryRaw: async (_: TemplateStringsArray, ...values: unknown[]) => {
@@ -41,7 +41,6 @@ async function run(market: string, now: string, days: Day[], lastRun: string, { 
       },
       stock: { count: async () => ACTIVE[market] },
       macroIndicator: { findFirst: async () => ({ observedAt: new Date(now) }) },
-      investorFlowDaily: { findFirst: async () => ({ tradeDate: new Date(now) }) },
       recommendationRun: { findFirst: async () => ({ executedAt: new Date(lastRun) }) },
     },
   });

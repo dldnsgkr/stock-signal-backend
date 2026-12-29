@@ -11,7 +11,6 @@ import { SchedulerModule } from './modules/scheduler/scheduler.module';
 import { HealthModule } from './modules/health/health.module';
 import { AlertModule } from './modules/alert/alert.module';
 import { SubscriptionModule } from './modules/subscriptions/subscription.module';
-import { MarketModule } from './modules/market/market.module';
 import { UsersModule } from './modules/users/users.module';
 import { WatchlistModule } from './modules/watchlist/watchlist.module';
 import { UserSettingsModule } from './modules/user-settings/user-settings.module';
@@ -46,7 +45,6 @@ import { NotificationsModule } from './modules/notifications/notifications.modul
     AdminModule,
     SchedulerModule,
     SubscriptionModule,
-    MarketModule,
     UsersModule,
     WatchlistModule,
     UserSettingsModule,

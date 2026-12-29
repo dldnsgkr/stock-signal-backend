@@ -49,12 +49,6 @@ export class AdminController {
     return this.adminService.triggerGenerateRecommendations(market);
   }
 
-  @Post('jobs/collect-investor-flow')
-  @ApiOperation({ summary: '투자자 수급 수집 실행 (KR 전용, days로 백필)' })
-  triggerCollectInvestorFlow(@Query('market') market = 'KR', @Query('days') days?: string) {
-    return this.adminService.triggerCollectInvestorFlow(market, days ? Number(days) : undefined);
-  }
-
   @Post('backtest/rescore')
   @ApiOperation({ summary: '백테스트 재점수화 (analysis 서비스 프록시)' })
   runBacktestRescore(@Body() body: Record<string, unknown>) {

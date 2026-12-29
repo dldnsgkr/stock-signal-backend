@@ -338,36 +338,6 @@ export class MacroProcessor {
   }
 }
 
-@Processor('collect-investor-flow')
-export class InvestorFlowProcessor {
-  private readonly logger = new Logger(InvestorFlowProcessor.name);
-
-  constructor(private readonly config: ConfigService) {}
-
-  @Process('collect')
-  async handleCollectInvestorFlow(job: Job<{ market: string; days?: number }>) {
-    const { market, days } = job.data;
-    if (market !== 'KR') {
-      this.logger.log(`Investor flow is KR-only, skipping ${market}`);
-      return { market, skipped: true };
-    }
-    this.logger.log(`Collecting investor flow for ${market}${days ? ` (days=${days})` : ''}...`);
-    try {
-      const analysisUrl = this.config.get('ANALYSIS_SERVICE_URL', 'http://localhost:8000');
-      // 백필(days 큼)은 KRX 호출이 일자당 4건이라 오래 걸린다 — 30분 여유
-      const data = await callAnalysis(
-        `${analysisUrl}/collect/investor-flow`,
-        { market, ...(days ? { days } : {}) },
-        1800000,
-      );
-      this.logger.log(`Investor flow collection done: ${JSON.stringify(data)}`);
-      return data;
-    } catch (err: unknown) {
-      throwForRetryPolicy(err, `collect-investor-flow/${market}`);
-    }
-  }
-}
-
 @Processor('check-sell-signals')
 export class SellSignalProcessor {
   private readonly logger = new Logger(SellSignalProcessor.name);
@@ -472,7 +442,6 @@ export class PipelineProcessor {
     @InjectQueue('collect-news') private newsQueue: Queue,
     @InjectQueue('collect-financials') private financialsQueue: Queue,
     @InjectQueue('collect-macro') private macroQueue: Queue,
-    @InjectQueue('collect-investor-flow') private investorFlowQueue: Queue,
     @InjectQueue('generate-recommendations') private recsQueue: Queue,
     @InjectQueue('check-sell-signals') private sellSignalQueue: Queue,
     private readonly prisma: PrismaService,
@@ -485,9 +454,9 @@ export class PipelineProcessor {
   // 오염·결측 데이터로 시그널을 만드는 것보다 파이프라인을 세우는 게 낫다.
   //
   // violations(중단)와 warnings(경고 후 진행)를 나눈다 — 기준은 **그 데이터가
-  // 채점·평가에 실제로 들어가는가**다. KR 수급은 점수 미반영 적재 전용인데도
-  // 중단 사유였던 탓에, KRX 로그인 요구 변경(2026-09-15) 하나로 KR 시그널이
-  // 18일간 전면 중단됐다. 보조 데이터는 시그널을 볼모로 잡지 않는다.
+  // 채점·평가에 실제로 들어가는가**다. 점수에 안 쓰던 한국 수급이 중단 사유였던 탓에
+  // KRX 로그인 요구 변경(2026-09-15) 하나로 KR 시그널이 18일간 전면 중단됐다(수급은 이제 받지 않는다).
+  // 보조 데이터는 시그널을 볼모로 잡지 않는다.
   private async validateDataContract(
     market: string,
     latest: Date | null,
@@ -521,7 +490,7 @@ export class PipelineProcessor {
     // 3. 벤치마크 지수 — **경고만.** EW_INDEX 는 성과 평가(알파) 전용이고 채점에는 안 쓰인다.
     // 평가 job 도 읽기 전에 price_daily 에서 다시 만든다. 중단 사유로 두면 평가가 며칠
     // 밀렸을 때 시그널까지 선다(2026-12-02 KR 이 '5일 미갱신' 으로 두 번 막혔다 —
-    // 11-30 Neon 접속 장애 + evaluate cron 지연의 연쇄). 수급과 같은 원칙이다.
+    // 11-30 Neon 접속 장애 + evaluate cron 지연의 연쇄).
     const benchmark = BENCHMARK_INDICATOR;
     const bench = await this.prisma.macroIndicator.findFirst({
       where: { marketCode: market, indicatorType: benchmark },
@@ -531,19 +500,6 @@ export class PipelineProcessor {
     if (!bench) warnings.push(`벤치마크(${benchmark}) 지수 없음`);
     else if (Date.now() - bench.observedAt.getTime() > 5 * dayMs) {
       warnings.push(`벤치마크(${benchmark}) ${Math.floor((Date.now() - bench.observedAt.getTime()) / dayMs)}일 미갱신`);
-    }
-
-    // 4. KR 수급 신선도 — **경고만.** 수급은 점수 미반영(적재 전용·/flow 표시)이라
-    // 오래돼도 시그널 품질과 무관하다. 중단 사유로 두면 KRX 쪽 변경 하나가
-    // 시그널 전체를 몇 주씩 세운다(2026-09-16~10-02 실제로 그랬다).
-    if (market === 'KR') {
-      const flow = await this.prisma.investorFlowDaily.findFirst({
-        orderBy: { tradeDate: 'desc' },
-        select: { tradeDate: true },
-      });
-      if (flow && Date.now() - flow.tradeDate.getTime() > 5 * dayMs) {
-        warnings.push(`수급 데이터 ${Math.floor((Date.now() - flow.tradeDate.getTime()) / dayMs)}일 미갱신`);
-      }
     }
 
     return { violations: problems, warnings };
@@ -625,10 +581,6 @@ export class PipelineProcessor {
       this.financialsQueue.add('collect', { market }, { attempts: 4, backoff: { type: 'exponential', delay: 10000 } }),
       this.macroQueue.add('collect',      { market }, { attempts: 3, backoff: { type: 'exponential', delay: 5000  } }),
     ]);
-    // 수급(투자자 순매수)은 KR 전용 — KRX 데이터
-    const flowJob = market === 'KR'
-      ? await this.investorFlowQueue.add('collect', { market }, { attempts: 3, backoff: { type: 'exponential', delay: 10000 } })
-      : null;
 
     // job.finished() 대신 15초 폴링 사용:
     // - 15초마다 event loop가 깨어나 Bull lock 갱신 타이머가 정상 작동
@@ -648,11 +600,10 @@ export class PipelineProcessor {
         this.isDone(this.newsQueue, String(nJob.id)),
         this.isDone(this.financialsQueue, String(fJob.id)),
         this.isDone(this.macroQueue, String(mJob.id)),
-        flowJob ? this.isDone(this.investorFlowQueue, String(flowJob.id)) : Promise.resolve(true),
       ]);
       const pct = 15 + Math.min(64, Math.round((elapsed / MAX_WAIT_MS) * 64));
       await safeProgress(job, pct);
-      this.logger.log(`[Pipeline] Phase 2 status: prices=${done[0]} news=${done[1]} financials=${done[2]} macro=${done[3]} flow=${done[4]}`);
+      this.logger.log(`[Pipeline] Phase 2 status: prices=${done[0]} news=${done[1]} financials=${done[2]} macro=${done[3]}`);
       if (done.every(Boolean)) break;
     }
     await safeProgress(job, 80);
