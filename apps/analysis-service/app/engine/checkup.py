@@ -1,10 +1,11 @@
 """
-종목 점검 계산(check_v2) — numpy 만 쓴다. 네트워크·DB·pandas 를 타지 않는다(CI 가 numpy 만 설치한다).
+종목 점검 계산(check_v3) — numpy 만 쓴다. 네트워크·DB·pandas 를 타지 않는다(CI 가 numpy 만 설치한다).
 
 2016~2026년 자료로 시험해 합격한 규칙을 그대로 옮긴 것이다. 정의와 근거는 워크스페이스
 `docs/superpowers/specs/2026-12-22-stock-checkup-design.md` 5장·7장, 시험 코드는
 `~/stock-signal-archive/longterm-20261222/code/`(base.py flags.py us_base.py us_run.py).
-check_v2 는 미국 가격 정리만 다르다 — 분할 기록이 있을 때만 고친다(시험은 같은 곳의 `v2-us-splits/`). 한국은 v1 과 같다.
+이름이 올라간 것은 미국 가격 정리뿐이고 한국 식은 v1 부터 그대로다: check_v2 는 분할 기록이 있을 때만 고치고(시험은 같은 곳의 `v2-us-splits/`),
+check_v3 은 기록이 있어도 그날 거래가 폭발했으면 고치지 않는다(`v3-real-moves/`).
 
 ⚠️ 식을 고치면 화면의 '100개 중 몇 개' 가 거짓이 된다. 고친 뒤에는 scripts/checkup_parity.py 가
    여전히 '다름 0' 이어야 하고, 정의 자체를 바꾸려면 새로 시험한 뒤 RULE_VERSION 을 올린다.
@@ -18,7 +19,7 @@ import numpy as np
 
 from app.collectors.dart_math import Fin
 
-RULE_VERSION = "check_v2"
+RULE_VERSION = "check_v3"
 # 시장마다 시험에 합격한 일곱 개. 이 순서로 저장하고 보여 준다
 REASONS = {
     "KR": ("VOLATILE", "LOSS", "PRICEY", "SPIKE", "HALF", "DILUTION", "NEW"),
@@ -31,6 +32,7 @@ NEW_SESSIONS = 245                         # 첫 거래일부터 이만큼이 �
 KNOWN_BEFORE_DAYS = 30                     # 이보다 앞서 알던 종목이면 첫 가격은 상장한 날이 아니다. 새로 상장한 종목은 29일 앞이 가장 일렀다
 FIN_MAX_AGE_DAYS = 550                     # 18개월 넘게 묵은 재무는 쓰지 않는다
 SPLIT_NEAR = 10                            # 미국: 분할 기록과 가격이 바뀐 날이 이만큼 어긋나도 같은 일로 본다
+REAL_TURNOVER = 150                        # 미국: 그날 거래대금이 평소의 이 배를 넘으면 분할 곁이라도 진짜 급등락이다. 10년 동안 분할이 빠진 날은 66배 이하, 진짜는 319배 이상이었다
 HISTORY_DAYS = 600                         # 가격과 분할 기록을 이만큼 받는다. 1년 전에 알던 자본금(보통 555일 전까지)을 덮는다
 
 # 자료가 이상한 날을 가려내는 기준 (spec 7.2, 7.3)
@@ -40,6 +42,7 @@ MAX_MISSING = 0.05                         # 마지막으로 정상이던 날 �
 MAX_SILENT = 0.02                          # 거래가 있던 종목 가운데 기준일 거래량이 없는 비율. 10년 동안 정상인 날은 0.9% 이하였다
 MIN_OF_USUAL = 0.70                        # 대상 종목 수 ÷ 최근 정상이던 날의 수. 10년 동안 정상인 날은 86% 이상이었다
 MAX_DISAGREE = 0.02                        # 어제 종가가 거래소 기준가와 3% 넘게 다른 대상 종목 비율
+BURST_VOLUME = 0.25                        # 10년 동안 하루 500만 달러 넘게 거래되는 종목이 정말로 두 배 뛴 날에는 앞 닷새의 0.53배 아래로 준 적이 없다
 SPLIT_VOLUME = 10                          # 10년 동안 잘못 반영된 병합은 거의 9배 이하, 병합 곁의 진짜 급등은 230배, 급락은 45배 이상이었다
 LISTING_GAP, LISTING_SAME, LISTING_FRESH = 0.03, 0.002, 0.70
 
@@ -147,9 +150,12 @@ def _fix_kr(q: float, day: int, traded_before: bool, splits) -> float | None:
     return None                            # 거래 재개 뒤의 진짜 급변
 
 
-def _fix_us(q: float, day: int, splits) -> float | None:
-    """2배 이상·절반 이하 움직임 가운데 분할 기록과 맞는 것. 기록이 없으면 진짜 급등락이다.
-    v1 은 정수 비율에 가까워도 고쳤는데 거의 모두 진짜 급락을 지운 것이었다(10년 466건, 그날 거래대금이 평소의 637배)"""
+def _fix_us(q: float, day: int, turnover: np.ndarray, splits) -> float | None:
+    """2배 이상·절반 이하 움직임 가운데 분할 기록과 맞는 것. turnover 는 앞 20거래일과 그날(마지막)의 거래대금이다.
+    기록이 없으면 진짜 급등락이다 — v1 은 정수 비율에 가까워도 고쳤는데 거의 모두 진짜 급락을 지운 것이었다(10년 466건, 그날 거래대금이 평소의 637배).
+    기록이 있어도 거래가 폭발했으면 진짜다 — v2 는 병합 닷새 뒤의 12.9배 급등(2026-09-22 의 JAGX)과 65% 급락(12-02 의 IMCC)을 분할로 읽었다"""
+    if turnover[-1] > REAL_TURNOVER * np.median(turnover[:-1]):
+        return None
     for d, x in splits:
         if abs(d - day) <= SPLIT_NEAR and (abs(q * x - 1) < .15 or abs(q / x - 1) < .15):
             return min((x, 1 / x), key=lambda k: abs(np.log(q * k)))
@@ -191,7 +197,7 @@ def build_panel(market: str, raws: Sequence[Raw]) -> Panel:
     fix = np.ones_like(ret)
     for t, j in zip(*np.where(np.abs(move) > .31 if market == "KR" else (move >= 1) | (move <= -.5))):
         q, day, splits = 1 + ret[t, j], int(days[t]), raws[j].splits
-        m = _fix_kr(q, day, volume[t - 1, j] > 0, splits) if market == "KR" else _fix_us(q, day, splits)
+        m = _fix_kr(q, day, volume[t - 1, j] > 0, splits) if market == "KR" else _fix_us(q, day, turnover[max(t - 20, 0):t + 1, j], splits)
         if m is not None:
             fix[t, j] = m
     ret = np.where(np.isnan(ret), 0, (1 + np.nan_to_num(ret)) * fix - 1)
@@ -363,7 +369,8 @@ def _split_mismatch(p: Panel) -> np.ndarray:
     """야후가 병합(여러 주를 한 주로 합침)을 앞 가격에 반영하지 않은 종목. 그대로 두면 '20일 동안 +1,316%' 같은 거짓을 보여 준다(2026-12 의 CAN).
     1년 안에 값이 두 배 넘게 뛰었는데 거래된 주식 수는 평소보다 준 날이 있는지 본다. 진짜로 뛴 날에는 몇 배로 는다(10년 동안 2,132번 가운데 1,811번이 5배 넘음).
     곁에 분할·병합 기록이 있고 그 비율이 움직임의 절반 넘게 설명하면 SPLIT_VOLUME 배까지, 떨어진 날도 본다 — 병합한 날 거래가 함께 는 종목도 있고,
-    앞 가격만 고쳐지고 실제 가격은 그대로라 하루 −99% 로 보이는 종목도 있다(2026-12-18 의 BFLR). 기록이 없으면 급락은 진짜다"""
+    앞 가격만 고쳐지고 실제 가격은 그대로라 하루 −99% 로 보이는 종목도 있다(2026-12-18 의 BFLR). 기록이 없으면 급락은 진짜다.
+    병합 직전에 거래가 폭발했으면 평소보다는 늘어 보이므로 바로 앞 닷새와도 견준다(2026-12-18 의 COOT)"""
     start = len(p.days) - YEAR
     out = np.zeros(len(p.symbols), bool)
     for i, j in zip(*np.where((p.ret[start:] >= 1) | (p.ret[start:] <= -.5))):
@@ -372,8 +379,10 @@ def _split_mismatch(p: Panel) -> np.ndarray:
         recorded = any(abs(d - p.days[t]) <= SPLIT_NEAR and min(abs(move + np.log(x)), abs(move - np.log(x))) < abs(move) / 2 for d, x in p.splits[j])
         limit = SPLIT_VOLUME if recorded else 1 if move > 0 else 0
         before = p.volume[:t, j][p.present[:t, j]]
-        if len(before) >= MIN_SESSIONS and p.volume[t, j] < np.median(before[-20:]) * limit:
-            out[j] = True
+        if len(before) < MIN_SESSIONS:
+            continue
+        calmed = move > 0 and p.volume[t, j] < np.median(before[-5:]) * BURST_VOLUME
+        out[j] |= calmed or p.volume[t, j] < np.median(before[-20:]) * limit
     return out
 
 

@@ -1,4 +1,4 @@
-"""점검 계산(check_v2). 가격은 모두 손으로 만든 것이다.
+"""점검 계산(check_v3). 가격은 모두 손으로 만든 것이다.
 
 여기 규칙은 2016~2026년 자료로 시험해 합격한 것이라, 식이 조금만 달라져도 화면의
 '100개 중 몇 개' 가 거짓이 된다. 실제 자료와의 대조는 scripts/checkup_parity.py 가 한다.
@@ -91,6 +91,25 @@ def test_us_crash_without_a_split_record_is_kept(last):
 def test_us_surge_without_a_split_record_is_kept():
     r, j = check("US", raw("SURG", closes=flat_then(np.full(10, 200.0))))
     assert r.facts["ret20"][j] == pytest.approx(1.0) and "SPIKE" in r.reasons[j]
+
+
+@pytest.mark.parametrize("surge,real", [(149, False), (151, True)])
+@pytest.mark.parametrize("times,code", [(3.0, "SPIKE"), (1 / 3, "PLUNGE")])
+def test_us_move_beside_a_split_is_real_when_trading_explodes(times, code, surge, real):
+    """병합한 종목은 그 무렵에 진짜로도 크게 움직여, 비율이 기록과 우연히 맞는 날이 있다(2026년의 JAGX·STKH 급등, IMCC 급락).
+    분할이 앞 가격에 빠졌을 뿐이라면 그날 거래대금은 평소와 비슷하다"""
+    r, j = check("US", merged(times=times, traded=surge / times, splits=[(MERGED_ON - 5, 1 / 3)]))
+    assert r.status[j] == "OK" and (code in r.reasons[j]) is real
+    assert r.facts["ret20"][j] == pytest.approx(times - 1 if real else 0, abs=1e-9)
+
+
+@pytest.mark.parametrize("traded,real", [(1.0, True), (0.0, False)])
+def test_us_first_trade_after_a_silent_split(traded, real):
+    """앞 20거래일에 거래가 없었다면 처음 거래된 날의 움직임은 진짜고(2026-06-03 의 TJGC), 그날도 거래가 없으면 야후가 값만 옮긴 것이다"""
+    s = merged(times=2.79, traded=1.0, splits=[(MERGED_ON - 5, 1 / 3)])
+    s.volume[-31:-11] = 0; s.volume[-11] *= traded
+    r, j = check("US", s)
+    assert r.facts["ret20"][j] == pytest.approx(1.79 if real else -.07, abs=1e-9)
 
 
 def test_kr_move_beyond_limit_is_flattened():
@@ -518,6 +537,15 @@ def test_us_reverse_split_yahoo_missed_is_price_check(traded, status):
 
 
 MERGED_ON = int(DAYS[-11])
+
+
+@pytest.mark.parametrize("left,status", [(0.24, "PRICE_CHECK"), (0.26, "OK")])
+def test_us_reverse_split_right_after_a_burst_is_price_check(left, status):
+    """병합 직전 며칠에 거래가 폭발하면 20거래일 가운데 값보다는 늘어 보인다(2026-12-18 의 COOT, 야후에 기록이 없었다). 바로 앞 닷새와도 견준다"""
+    s = merged(traded=1.0)
+    s.volume[-16:-11] = 3e10; s.volume[-11:] = 3e10 * left
+    r, j = check("US", s)
+    assert r.status[j] == status and not r.hold
 
 
 def test_us_recorded_reverse_split_is_repaired_when_it_fits():
