@@ -1,5 +1,5 @@
 # 서버리스 마이그레이션 0단계 PoC — GitHub Actions 러너에서 데이터 소스가 응답하는가.
-# 최대 리스크 선검증: yfinance(야후)·KRX 가 러너 IP 대역을 차단하면 설계가 성립하지 않는다.
+# 최대 리스크 선검증: yfinance(야후)가 러너 IP 대역을 차단하면 설계가 성립하지 않는다.
 name: PoC data sources
 on: workflow_dispatch
 
@@ -7,14 +7,11 @@ jobs:
   poc:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      KRX_ID: ${{ secrets.KRX_ID }}
-      KRX_PW: ${{ secrets.KRX_PW }}
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip -q install yfinance pykrx pandas
+      - run: pip -q install yfinance pandas
       - name: yfinance 배치 수집 (파이프라인과 같은 100종목 배치 형태 x2)
         run: |
           python - <<'PYEOF'
@@ -49,15 +46,4 @@ jobs:
                   last[s] = str(df.index[-1].date()) if len(df) else "EMPTY"
               print(f"attempt{attempt+1} utc={dt.datetime.utcnow():%H:%M:%S}", last)
               time.sleep(20)
-          PYEOF
-      - name: pykrx 로그인 + 수급 1구간 (KRX secrets 설정 시에만)
-        if: ${{ env.KRX_ID != '' }}
-        run: |
-          python - <<'PYEOF'
-          from pykrx.website.krx.market.core import 투자자별_순매수상위종목
-          df = 투자자별_순매수상위종목().fetch("20261001", "20261002", "STK", "9000")
-          n = 0 if df is None else len(df)
-          print("krx rows:", n)
-          assert n > 100, "KRX 러너에서 로그인/수집 실패"
-          print("KRX_POC_PASS")
           PYEOF

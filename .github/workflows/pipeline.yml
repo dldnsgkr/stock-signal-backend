@@ -4,8 +4,6 @@
 #
 # 필요 secrets: NEON_DATABASE_URL (필수),
 #               VAPID_PUBLIC_KEY/VAPID_PRIVATE_KEY/VAPID_SUBJECT (웹푸시 — 없으면 푸시만 비활성)
-# KRX 계정(KRX_ID/KRX_PW)은 넘기지 않는다(2026-12-28). 거래소가 12-24 에 사이트를 고친 뒤 pykrx 의 로그인이
-# 거절되는데, pykrx 는 요청마다 다시 로그인을 시도해(한 실행에 31번) 계정이 잠길 수 있다. 수급은 로그인 없이도 온다.
 name: pipeline
 # 제목에 시장·작업을 넣는다 — healthcheck 가 '그날 전체 파이프라인이 성공했는가' 를 이 제목으로
 # 찾고(휴장일 판정), 관리자 화면 실행 이력도 여기서 시장을 읽는다. 형식을 바꾸면 둘 다 볼 것.
@@ -40,7 +38,6 @@ on:
           - collect-news
           - collect-financials
           - collect-macro
-          - collect-investor-flow
           - generate-recommendations
           - check-sell-signals
       skip_if_recent:

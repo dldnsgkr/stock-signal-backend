@@ -1,4 +1,4 @@
-"""AI 종목 브리핑 — 시그널 근거 + 뉴스 + 수급을 LLM 으로 한국어 요약.
+"""AI 종목 브리핑 — 시그널 근거 + 뉴스를 LLM 으로 한국어 요약.
 
 캐시: (symbol, 최신 추천 시각) 키. 새 추천이 없으면 재호출 없이 캐시 반환.
 LLM 미설정/오류 시 503 로 안내(프론트는 조용히 숨김).
@@ -83,27 +83,7 @@ async def briefing(
         ORDER BY n.published_at DESC LIMIT 5
     """), {"sid": row["id"]})).mappings().all()
 
-    # KR 수급 (최근 5거래일 외국인/기관 순매수 합)
-    flow_line = ""
-    if row["market"] == "KR":
-        f = (await db.execute(text("""
-            WITH d AS (SELECT DISTINCT trade_date FROM investor_flow_daily
-                       WHERE stock_id = :sid ORDER BY trade_date DESC LIMIT 5)
-            SELECT investor_type, SUM(net_buy_value)::bigint AS net
-            FROM investor_flow_daily
-            WHERE stock_id = :sid AND trade_date IN (SELECT trade_date FROM d)
-            GROUP BY investor_type
-        """), {"sid": row["id"]})).mappings().all()
-        parts = []
-        for fr in f:
-            if fr["investor_type"] in ("foreign", "institution"):
-                label = "외국인" if fr["investor_type"] == "foreign" else "기관"
-                eok = round((fr["net"] or 0) / 1e8)
-                parts.append(f"{label} {'+' if eok >= 0 else ''}{eok}억")
-        if parts:
-            flow_line = "최근 5거래일 수급: " + ", ".join(parts)
-
-    prompt = _build_prompt(row, news_rows, flow_line)
+    prompt = _build_prompt(row, news_rows)
     try:
         # gemini-flash-latest 는 사고(thinking) 토큰을 ~500 소비하므로 넉넉히 준다
         # (thinkingBudget=0 은 이 모델에서 400 거부됨). 부족하면 답이 잘린다.
@@ -127,7 +107,7 @@ async def briefing(
     return JSONResponse(content={**result, "cached": False})
 
 
-def _build_prompt(row, news_rows, flow_line: str) -> str:
+def _build_prompt(row, news_rows) -> str:
     action_kr = {"BUY": "매수", "WATCH": "관심", "AVOID": "회피", "SELL": "청산"}.get(row["action"], "관심")
     sd = row["score_detail_json"] or {}
     reasons = row["reasons_json"] or []
@@ -156,10 +136,8 @@ def _build_prompt(row, news_rows, flow_line: str) -> str:
 [최근 뉴스]
 {news_txt or '수집된 뉴스 없음'}
 
-{flow_line}
-
 작성 지침:
 - 3~4문장, 존댓말, 과장 없이 담백하게. 마크다운 기호(**, #, - 등) 없이 순수 텍스트로.
-- 시그널 판정의 이유를 위 데이터로 설명하고, 뉴스·수급이 이를 뒷받침하거나 반대하는지 언급.
+- 시그널 판정의 이유를 위 데이터로 설명하고, 뉴스가 이를 뒷받침하거나 반대하는지 언급.
 - 데이터에 없는 내용(목표가, 실적 전망 등)은 지어내지 마세요.
 - 마지막에 한 문장으로 "본 요약은 데이터 기반 참고 자료이며 투자 권유가 아닙니다." 를 덧붙이세요."""
